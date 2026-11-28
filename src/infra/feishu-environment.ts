@@ -1,7 +1,11 @@
+import { ensureCredentials } from './feishu-credentials.ts'
+
 /** Per-child Feishu CLI configuration; never changes the host environment. */
-export function feishuEnvironment(configDir?: string, base: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+export function feishuEnvironment(configDir?: string, base: NodeJS.ProcessEnv = {}, repairCredentials = true): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' }
   if (!configDir) return env
+  // Repair a managed CLI config even after an external config init rewrites it while the host is live.
+  if (repairCredentials) ensureCredentials(configDir)
   // DSH may inherit another agent's workspace markers. Undefined entries are tombstones
   // for the subprocess service's ambient environment, not just omissions from this object.
   for (const key of new Set([...Object.keys(process.env), ...Object.keys(base), 'HERMES_HOME', 'OPENCLAW_HOME', 'LARK_CHANNEL',

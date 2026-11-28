@@ -40,6 +40,8 @@ export interface SourceContext {
   readonly ready: Promise<void>
   /** True once setup resolved the repository and accounts; Sources poll only then. */
   configured(): boolean
+  /** Retry a missing account in place; abort cancels any in-flight account probe. */
+  recoverAccount?(signal?: AbortSignal): Promise<void>
   /** Setup problem keeping this Source's account from running; only the Feishu bot check reports one. */
   readonly problem?: SetupProblem | undefined
   /** Returns a Source's configuration while enabled, or undefined while disabled or uninstalled. */

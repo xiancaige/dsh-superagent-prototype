@@ -9,6 +9,7 @@ import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
 import { SetupError } from './setup.ts'
 import { feishuEnvironment } from './infra/feishu-environment.ts'
+import { ensureCredentials, redactCredentialError } from './infra/feishu-credentials.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 // Accept POSIX roots, rooted Windows drives and UNC shares, but not drive-relative C:dir or root-relative \\dir.
@@ -238,7 +239,12 @@ const BotInfo = z.object({ bot: z.object({ open_id: z.string().regex(/^ou_[A-Za-
 export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
   const { cli: name, configDir } = FeishuBotSchema.parse(feishu ?? {})
   if (!name) return undefined
-  const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('feishuCliFailed', { output: reason(error) }) }
+  const fail = (error: unknown): never => {
+    if (error instanceof SetupError) throw error
+    const output = redactCredentialError(reason(error), configDir)
+    throw new SetupError('feishuCliFailed', { output })
+  }
+  if (configDir) { try { ensureCredentials(configDir) } catch (error) { fail(error) } }
   let cli = ''
   try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
   const run = (...args: string[]): Promise<string> => (configDir ? probe([cli, ...args], feishuEnvironment(configDir)) : probe([cli, ...args])).catch(fail)

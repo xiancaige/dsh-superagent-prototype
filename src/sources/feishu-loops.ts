@@ -17,13 +17,51 @@ import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
 
-export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
-  Promise.allSettled([
+export const runFeishu = async (ctx: SourceContext, signal: AbortSignal): Promise<unknown> => {
+  // A single gate owns recovery for all consumers, history and chat-name loops. None is left permanently stopped.
+  if (!await waitForFeishuAccount(ctx, signal)) return
+  return Promise.allSettled([
     watch, backfillLoop, chatNamesLoop,
     // The CLI allows one EventKey per consumer, so card clicks and bot-menu clicks each need their own; each exists only where the host handles it.
     ...ctx.cardAction ? [(ctx: SourceContext, signal: AbortSignal) => watch(ctx, signal, 'card.action.trigger')] : [],
     ...ctx.menuAction ? [(ctx: SourceContext, signal: AbortSignal) => watch(ctx, signal, 'application.bot.menu_v6')] : [],
   ].map(loop => loop(ctx, signal)))
+}
+
+/** Wait for startup authentication to recover; stopping or disabling the source never starts another consumer. */
+export async function waitForFeishuAccount(ctx: SourceContext, signal: AbortSignal, retryMs = 60_000): Promise<boolean> {
+  // Older hosts/test contexts have no recovery hook: preserve their existing one-shot setup behaviour.
+  if (!ctx.recoverAccount) return true
+  const untilAborted = async (work: Promise<unknown>): Promise<void> => {
+    if (signal.aborted) return
+    let stop: () => void = () => {}
+    const aborted = new Promise<void>(resolve => { stop = resolve; signal.addEventListener('abort', stop, { once: true }) })
+    try { await Promise.race([work, aborted]) }
+    finally { signal.removeEventListener('abort', stop) }
+  }
+  await untilAborted(ctx.ready)
+  while (!signal.aborted) {
+    const config = enabled(ctx)
+    if (config && ctx.configured() && ctx.deployment.feishu) return true
+    if (config?.cli && ctx.configured()) {
+      const attempt = new AbortController()
+      const check = setInterval(() => { if (!enabled(ctx)) attempt.abort() }, 1000)
+      const attemptSignal = AbortSignal.any([signal, attempt.signal])
+      try { await untilAborted(ctx.recoverAccount(attemptSignal)) }
+      catch { /* The account hook publishes its structured problem; do not expose raw CLI output here. */ }
+      finally { clearInterval(check) }
+      if (signal.aborted) return false
+      if (enabled(ctx) && ctx.configured() && ctx.deployment.feishu) return true
+    }
+    if (signal.aborted) return false
+    if (!enabled(ctx)) ctx.report('feishu', health('paused', 'sourceOff'))
+    else if (ctx.problem) ctx.report('feishu', { state: 'error', detail: ctx.problem.detail, at: new Date().toISOString() })
+    else available(ctx)
+    ctx.report('history', health('paused', 'feishuBotMissing'))
+    await delay(Math.min(Math.max(1, retryMs), 60_000), undefined, { signal }).catch(() => {})
+  }
+  return false
+}
 const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu
@@ -68,7 +106,7 @@ function available(ctx: SourceContext): boolean {
 /** Runs the live event consumer only while the Source is enabled; disabling it stops the consumer within five seconds. */
 async function watch(ctx: SourceContext, signal: AbortSignal, eventKey = 'im.message.receive_v1'): Promise<void> {
   await ctx.ready
-  // Setup restarts dsh-superagent once it resolves the bot; until then nothing runs.
+  // runFeishu's shared gate retries missing accounts before starting any of these loops.
   if (!available(ctx)) return
   let retry: number | undefined
   while (!signal.aborted) {

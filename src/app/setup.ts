@@ -24,6 +24,7 @@ export const setupChanged = (before: Settings, after: Settings): boolean => setu
  */
 export class Setup {
   private resolved?: Deployment
+  private feishuRecovery?: Promise<void>
   problem?: SetupProblem
   feishuProblem?: SetupProblem
   wecomProblem?: SetupProblem
@@ -54,6 +55,37 @@ export class Setup {
       this.problem = error.problem
       return false
     }
+  }
+  /** Retry only the missing bot, without restarting the runtime or any running assignment. */
+  recoverFeishu(settings: Settings, signal?: AbortSignal): Promise<void> {
+    if (this.feishuRecovery) return this.feishuRecovery
+    const deployment = this.resolved
+    const source = settings.sources.feishu
+    if (!deployment || deployment.feishu || !source?.enabled || !source.config.cli
+      || this.host.lifetime.aborted || signal?.aborted) return Promise.resolve()
+    const lifetime = signal ? AbortSignal.any([this.host.lifetime, signal]) : this.host.lifetime
+    const recovery = Promise.resolve().then(async () => {
+      if (lifetime.aborted) return
+      const { context, machine } = this.host
+      const probe = workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
+      try {
+        const feishu = await resolveFeishuBot(machine, source.config, probe)
+        if (lifetime.aborted || this.resolved !== deployment) return
+        if (feishu) {
+          deployment.feishu = feishu
+          this.feishuProblem = undefined
+          context.logger.info('dsh-superagent recovered Feishu account without restarting workers')
+        }
+      } catch (error) {
+        if (lifetime.aborted) return
+        // CLI output can contain credentials. Retain the structured reason, never raw subprocess output.
+        const safe = error instanceof SetupError ? new SetupError(error.code) : new SetupError('feishuCliFailed')
+        this.feishuProblem = safe.problem
+        context.logger.warn('dsh-superagent Feishu account recovery failed (%s); retrying automatically', safe.code)
+      }
+    }).finally(() => { if (this.feishuRecovery === recovery) this.feishuRecovery = undefined })
+    this.feishuRecovery = recovery
+    return recovery
   }
   /** Trigger a restart to re-run setup, refusing if setup, Feishu and WeCom are already healthy so running assignments are not interrupted. */
   check(): void {
@@ -88,6 +120,7 @@ export class Setup {
     const { context, machine, lifetime } = this.host
     // A re-run rereads the WeCom account from what it finds now; a save that fixed it must clear its problem.
     this.wecomProblem = undefined
+    this.feishuProblem = undefined
     // Lazily construct the worker probe: unconfigured local deployments need no subprocess service.
     const probe: ReturnType<Setup['probe']> = (argv, env) => this.probe()(argv, env)
     const deployment = machine.executionMode === 'local' ? localDeployment(machine)
