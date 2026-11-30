@@ -38,7 +38,7 @@ it('the real Runtime routes a committed worker completion to evolution without a
     await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done locally' })
     await h.runtime.idle()
     expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed')
-    expect(analyze).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: ticket.id, sessionId, outcome: 'completed' }))
+    expect(analyze).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ticketId: ticket.id, sessionId, outcome: 'completed', delivery: 'ticket-end' }))
     expect(h.runtime.store.get(KV.runtime.ticketAnalysis(ticket.id))?.result.jobId).toBe('runtime-job')
     expect(ticketDetail({ store: h.runtime.store, sources: h.runtime.sources, links: h.runtime.links() }, ticket.id)?.evolutionAnalysis?.result.jobId).toBe('runtime-job')
     expect(broadcast.mock.calls.some(call => String(call[0]) === 'console/ticket-ended')).toBe(false)

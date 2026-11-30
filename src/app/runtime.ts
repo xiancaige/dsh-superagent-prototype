@@ -488,7 +488,7 @@ export class Runtime extends Service implements SourceHost {
               effects.enqueue('finalize', ticketId, { ticketId, endedAt: store.tickets.get(ticketId)!.ended!.at, command })
             }
             effects.enqueue('ticketAnalysis', ticketId, { ticketId, sessionId: workerSessionId(ticketId), by, outcome,
-              ...reason ? { reason } : {}, at: event.at })
+              ...reason ? { reason } : {}, at: event.at, delivery: 'ticket-end' })
           }
         } })
       // Update the `evals` and `allowlist` health entries on every pass, and notify slow explicit Feishu evaluations.

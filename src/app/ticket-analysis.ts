@@ -88,6 +88,8 @@ export interface TicketAnalysisInput {
   outcome: TicketOutcome
   reason?: string
   at: string
+  /** Only the normal ticket-end effect defers successful tickets; maintenance stays immediate. */
+  delivery?: 'ticket-end'
 }
 export interface TicketAnalysisResult {
   ok: boolean
