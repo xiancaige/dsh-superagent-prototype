@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildModelCard, FeishuCommands, type FeishuCommandsHost } from '../src/app/feishu-commands.ts'
+import { buildModelCard, FeishuCommands, parseQuickModelCommand, type FeishuCommandsHost } from '../src/app/feishu-commands.ts'
 import { receive } from '../src/sources/feishu-loops.ts'
 import { modelCardAction, modelMenuAction, sendModelCard as sendCard } from '../src/sources/feishu-model-card.ts'
 import { sendFeishu } from '../src/sources/feishu-channel.ts'
@@ -232,4 +232,94 @@ it('reads TODO details across blank index gaps, strips checkpoints, rejects trav
   await writeFile(join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'TODO.md'), '| 4 | Link | [link](todo/link.md) |')
   await commands.receive(trigger('/todo 4', 'om_four'))
   expect(replies.at(-1)!.text).toContain('越界')
+})
+it('supports one-click provider/model, unique model shorthand, /switch-model and Chinese quick commands without LLM', async () => {
+  const { host, trigger, replies, save, selectModel } = fixture()
+  ;(host.context.sessionController.modelCatalog as ReturnType<typeof vi.fn>).mockResolvedValue({
+    groups: [
+      { id: 'deepseek', models: [{ id: 'deepseek-chat' }, { id: 'shared-model' }] },
+      { id: 'openai', models: [{ id: 'gpt-5' }, { id: 'shared-model' }] },
+    ],
+    default: { provider: 'deepseek', model: 'deepseek-chat' },
+  })
+  const commands = new FeishuCommands(host)
+
+  // provider/model one-click switches both main (eval) and worker (executor) sessions
+  expect(await commands.receive(trigger('/model deepseek/deepseek-chat', 'om_slash'))).toBe(true)
+  expect(save).toHaveBeenCalledWith('eval', expect.objectContaining({ model: { provider: 'deepseek', model: 'deepseek-chat' } }), 0, 'tool')
+  expect(save).toHaveBeenCalledWith('executor', expect.objectContaining({ model: { provider: 'deepseek', model: 'deepseek-chat' } }), 0, 'tool')
+  expect(selectModel.mock.calls.map(call => call[0])).toEqual([
+    { sessionId: 'master', provider: 'deepseek', model: 'deepseek-chat' },
+    { sessionId: 'worker-ticket', provider: 'deepseek', model: 'deepseek-chat' },
+  ])
+  expect(replies.at(-1)!.text).toContain('已切换主会话与 Worker')
+
+  // /switch-model with unique model name resolves provider automatically
+  save.mockClear(); selectModel.mockClear()
+  expect(await commands.receive(trigger('/switch-model gpt-5', 'om_short'))).toBe(true)
+  expect(save).toHaveBeenCalledTimes(2)
+  expect(selectModel.mock.calls.map(call => call[0])).toEqual([
+    { sessionId: 'master', provider: 'openai', model: 'gpt-5' },
+    { sessionId: 'worker-ticket', provider: 'openai', model: 'gpt-5' },
+  ])
+
+  // Chinese quick command switches main + worker directly without entering LLM intake
+  save.mockClear(); selectModel.mockClear()
+  expect(await commands.receive(trigger('一键切换模型 deepseek/deepseek-chat', 'om_zh_direct'))).toBe(true)
+  expect(save).toHaveBeenCalledTimes(2)
+  expect(selectModel).toHaveBeenCalledTimes(2)
+
+  // Ambiguous model shorthand across multiple providers is rejected cleanly without saving
+  save.mockClear(); selectModel.mockClear()
+  expect(await commands.receive(trigger('切换模型 shared-model', 'om_ambig'))).toBe(true)
+  expect(save).not.toHaveBeenCalled(); expect(selectModel).not.toHaveBeenCalled()
+  expect(replies.at(-1)!.text).toContain('匹配多个提供方')
+
+  // Natural-language tasks mentioning model switching must NOT be intercepted
+  expect(parseQuickModelCommand('切换模型逻辑有问题帮我修一下')).toBeUndefined()
+  expect(await commands.receive(trigger('切换模型逻辑有问题帮我修一下', 'om_task'))).toBe(false)
+})
+it('renders main + worker current models on the interactive card and supports scope switching', async () => {
+  const { host, trigger, save, selectModel } = fixture()
+  const sentCards: any[] = []
+  host.sendModelCard = async (_target, card) => { sentCards.push(card) }
+  const commands = new FeishuCommands(host)
+
+  // Chinese trigger opens the one-click card directly
+  expect(await commands.receive(trigger('切换模型', 'om_card_zh'))).toBe(true)
+  expect(sentCards).toHaveLength(1)
+  const firstCard = sentCards[0]!
+  expect(firstCard.header.title.content).toContain('主会话 + Worker')
+  expect(firstCard.body.elements[0].content).toContain('主会话：')
+  expect(firstCard.body.elements[0].content).toContain('Worker：')
+
+  // Clicking the scope button sends a main-only card
+  const mainScopeBtn = firstCard.body.elements.find((el: any) => el.tag === 'button' && el.behaviors?.[0]?.value?.cmd === 'model-scope' && el.behaviors[0].value.target === 'main')
+  expect(mainScopeBtn).toBeTruthy()
+  const scopeClick = modelCardAction({
+    type: 'card.action.trigger',
+    operator_id: 'ou_operator',
+    chat_id: 'oc_chat',
+    token: 'tok_scope',
+    action_value: JSON.stringify(mainScopeBtn.behaviors[0].value),
+  })
+  expect(await commands.cardAction(scopeClick)).toBe(true)
+  expect(sentCards).toHaveLength(2)
+  const mainCard = sentCards[1]!
+  expect(mainCard.header.title.content).toContain('主会话')
+
+  // Clicking a model button on the main-only card updates only eval & master session
+  const modelBtn = mainCard.body.elements.find((el: any) => el.tag === 'button' && el.behaviors?.[0]?.value?.cmd === 'model')
+  expect(modelBtn.behaviors[0].value.target).toBe('main')
+  const modelClick = modelCardAction({
+    type: 'card.action.trigger',
+    operator_id: 'ou_operator',
+    chat_id: 'oc_chat',
+    token: 'tok_main_pick',
+    action_value: JSON.stringify(modelBtn.behaviors[0].value),
+  })
+  expect(await commands.cardAction(modelClick)).toBe(true)
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(save).toHaveBeenCalledWith('eval', expect.objectContaining({ model: { provider: 'provider', model: 'model' } }), 0, 'tool')
+  expect(selectModel.mock.calls.map(call => call[0].sessionId)).toEqual(['master'])
 })

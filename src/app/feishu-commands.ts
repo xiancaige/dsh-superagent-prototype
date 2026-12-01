@@ -53,30 +53,76 @@ const singleLine = (text: string, max = 60): string => {
 const isTicketFilter = (value: string): value is TicketCommandFilter => (TICKET_FILTERS as readonly string[]).includes(value)
 const newestTickets = (tickets: readonly Ticket[]): Ticket[] => tickets.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 
+export type ModelSwitchTarget = 'all' | 'main' | 'worker'
+export interface BuildModelCardOptions {
+  worker?: RoleModel | null
+  target?: ModelSwitchTarget
+}
+const MODEL_TARGET_LABELS: Record<ModelSwitchTarget, string> = {
+  all: '主会话 + Worker',
+  main: '仅主会话',
+  worker: '仅 Worker',
+}
+const MODEL_CARD_TITLES: Record<ModelSwitchTarget, string> = {
+  all: '一键切换模型（主会话 + Worker）',
+  main: '切换主会话模型',
+  worker: '切换 Worker 模型',
+}
+const formatRoleModel = (model?: RoleModel | null): string => model ? `${model.provider}/${model.model}` : '默认'
+
 /** Who a model or management card was sent to: only that person's click counts. A menu click names no chat, so `chatId` may be learned from the click. */
 interface CardOwner { actor: string; chatId?: string; direct: boolean; at: number }
 const cards = family<CardOwner>('feishu-model-card:')
 const callbackSchema = z.object({ token: z.string().min(1), operator: z.object({ open_id: z.string().min(1) }),
   context: z.object({ open_chat_id: z.string(), open_message_id: z.string().optional() }),
   action: z.object({ value: z.discriminatedUnion('cmd', [
-    z.object({ cmd: z.literal('model'), request: z.string(), provider: z.string().min(1), model: z.string().min(1) }).strict(),
+    z.object({ cmd: z.literal('model'), request: z.string(), provider: z.string().min(1), model: z.string().min(1),
+      target: z.enum(['all', 'main', 'worker']).optional() }).strict(),
+    z.object({ cmd: z.literal('model-scope'), request: z.string(), target: z.enum(['all', 'main', 'worker']) }).strict(),
     z.object({ cmd: z.literal('ticket'), request: z.string(),
       action: z.enum(['list', 'detail', 'stop', 'retry', 'ask', 'pause', 'resume']),
       ticketId: z.string().min(1).optional(),
       filter: z.enum(TICKET_FILTERS).optional(),
       page: z.number().int().min(1).optional() }).strict(),
   ]) }) })
-export function buildModelCard(catalog: Awaited<ReturnType<FeishuCommandsHost['context']['sessionController']['modelCatalog']>>, current?: RoleModel | null, request?: string): object {
+export function buildModelCard(
+  catalog: Awaited<ReturnType<FeishuCommandsHost['context']['sessionController']['modelCatalog']>>,
+  current?: RoleModel | null,
+  request?: string,
+  options?: BuildModelCardOptions,
+): object {
   const rows = catalog.groups.flatMap(group => group.models.map(model => ({ provider: group.id, model: model.id })))
-  const active = current ? `${current.provider}/${current.model}` : ''
-  const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: `当前模型：${active || '默认'}\n${rows.length} 个模型，点击按钮切换` }]
+  const target: ModelSwitchTarget = options?.target ?? 'all'
+  const hasWorker = options !== undefined && 'worker' in options
+  const mainKey = current ? `${current.provider}/${current.model}` : ''
+  const workerKey = hasWorker ? (options.worker ? `${options.worker.provider}/${options.worker.model}` : '') : mainKey
+  const headerLines = hasWorker
+    ? `主会话：${formatRoleModel(current)} | Worker：${formatRoleModel(options.worker)}\n范围：${MODEL_TARGET_LABELS[target]}，${rows.length} 个模型，点击按钮一键切换`
+    : `当前模型：${mainKey || '默认'}\n范围：${MODEL_TARGET_LABELS[target]}，${rows.length} 个模型，点击按钮切换`
+  const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: headerLines }]
   for (const row of rows.slice(0, MODEL_CARD_MAX)) {
-    const selected = active === `${row.provider}/${row.model}`
+    const rowKey = `${row.provider}/${row.model}`
+    const selected = target === 'main' ? mainKey === rowKey
+      : target === 'worker' ? workerKey === rowKey
+      : mainKey === rowKey && (!hasWorker || workerKey === rowKey)
     elements.push({ tag: 'button', text: { tag: 'plain_text', content: `${selected ? '✓ ' : ''}${row.provider} / ${row.model}`.slice(0, 40) },
-      type: selected ? 'primary' : 'default', width: 'fill', behaviors: [{ type: 'callback', value: { cmd: 'model', ...row, ...request ? { request } : {} } }] })
+      type: selected ? 'primary' : 'default', width: 'fill',
+      behaviors: [{ type: 'callback', value: { cmd: 'model', ...row, ...target !== 'all' ? { target } : {}, ...request ? { request } : {} } }] })
   }
-  if (rows.length > MODEL_CARD_MAX) elements.push({ tag: 'markdown', content: `其余 ${rows.length - MODEL_CARD_MAX} 个模型未显示；使用 /model <provider> <model> 切换` })
-  return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: '选择模型' } }, body: { elements } }
+  if (rows.length > MODEL_CARD_MAX) elements.push({ tag: 'markdown', content: `其余 ${rows.length - MODEL_CARD_MAX} 个模型未显示；使用 /model <provider>/<model> 切换` })
+  if (request) {
+    const scopeButtons: { target: ModelSwitchTarget; label: string }[] = [
+      { target: 'all', label: '范围：一键切主会话 + Worker' },
+      { target: 'main', label: '范围：仅切主会话' },
+      { target: 'worker', label: '范围：仅切 Worker' },
+    ]
+    for (const item of scopeButtons) {
+      if (item.target === target) continue
+      elements.push({ tag: 'button', text: { tag: 'plain_text', content: item.label }, type: 'default', width: 'fill',
+        behaviors: [{ type: 'callback', value: { cmd: 'model-scope', target: item.target, request } }] })
+    }
+  }
+  return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: MODEL_CARD_TITLES[target] } }, body: { elements } }
 }
 export function buildTicketsCard(all: readonly Ticket[], options: { filter?: TicketCommandFilter; page?: number; paused?: boolean;
   maxWorkers?: number; env?: EnvironmentExclusivityView; request?: string } = {}): object {
@@ -200,7 +246,19 @@ export function parseFastStatusQuery(raw: string): { target?: string } | undefin
   if (suffix) return { target: suffix[1]! }
   return undefined
 }
-const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态；/stop <ID> [原因] 结束；/retry <ID> 重试；/ask <ID> 催报；/note <ID> <内容> 备注。控制：/status 总览；/pause|/resume 暂停恢复；/env 环境锁；/unlock [force] 解锁源工程；/sync 名单；/todo [编号]；/model 模型。'
+const QUICK_MODEL_RE = /^(?:一键)?(?:切换模型|切模型|换模型)(?:\s+([\s\S]+))?$/
+const QUICK_MODEL_ARGS_RE = /^[\w.:/-]+(?:\s+[\w.:/-]+){0,2}$/
+/** Recognizes deterministic Chinese quick model-switch commands without intercepting ordinary natural-language tasks. */
+export function parseQuickModelCommand(raw: string): { rawArgs: string } | undefined {
+  const cleaned = raw.trim().replace(/[？?！!。.,，\s]+$/u, '').trim()
+  const match = QUICK_MODEL_RE.exec(cleaned)
+  if (!match) return undefined
+  const rawArgs = (match[1] ?? '').trim()
+  if (!rawArgs) return { rawArgs: '' }
+  return QUICK_MODEL_ARGS_RE.test(rawArgs) ? { rawArgs } : undefined
+}
+const MODEL_COMMANDS = new Set(['/model', '/mode', '/models', '/switch-model', '/switchmodel'])
+const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态；/stop <ID> [原因] 结束；/retry <ID> 重试；/ask <ID> 催报；/note <ID> <内容> 备注。控制：/status 总览；/pause|/resume 暂停恢复；/env 环境锁；/unlock [force] 解锁源工程；/sync 名单；/todo [编号]；/model [provider/model] 或 切换模型 一键切主/Worker模型。'
 export interface FeishuCommandsHost {
   context: Context
   store: Store
@@ -253,6 +311,27 @@ export class FeishuCommands {
       if (store.get(receipt)) return true
       const chatAddress = { chatId: event.context.open_chat_id, delivery: 'chat', ...owner.direct ? { direct: 'true' } : {} }
       const chatChannel = { source: 'feishu', thread: `feishu:${event.context.open_chat_id}`, address: chatAddress }
+      if (value.cmd === 'model-scope' && this.host.sendModelCard) {
+        try {
+          const request = randomUUID()
+          const catalog = await this.host.context.sessionController.modelCatalog()
+          const currentSettings = store.settings()
+          const card = buildModelCard(catalog, currentSettings.eval.model ?? catalog.default, request, {
+            worker: currentSettings.executor.model ?? catalog.default,
+            target: value.target,
+          })
+          store.set(cards(request), { actor: event.operator.open_id, chatId: event.context.open_chat_id, direct: owner.direct, at: Date.now() })
+          await this.host.sendModelCard({ id: event.token, chatId: event.context.open_chat_id }, card)
+          store.set(receipt, { text: 'card sent' })
+        } catch (error) {
+          const text = imSummary(`模型卡片发送失败：${error instanceof Error ? error.message.slice(0, 120) : '执行失败'}`)
+          store.atomic(() => {
+            store.set(receipt, { text })
+            this.host.outbox.send({ id: key('feishu-model-choice', event.token), kind: 'reply', text, channel: chatChannel })
+          })
+        }
+        return true
+      }
       if (value.cmd === 'ticket' && (value.action === 'list' || value.action === 'detail') && this.host.sendModelCard) {
         try {
           const request = randomUUID()
@@ -278,16 +357,18 @@ export class FeishuCommands {
       let text: string
       try {
         text = imSummary(value.cmd === 'model'
-          ? await this.model([value.provider, value.model], event.token)
+          ? await this.model([value.provider, value.model, value.target ?? 'all'], event.token)
+          : value.cmd === 'model-scope'
+          ? '当前部署未启用模型卡片。'
           : await this.ticketCardAction(value))
       } catch (error) {
-        const hint = value.cmd === 'model' ? '可重新点击或发 /model 重试。' : '可发 /tickets 重试。'
+        const hint = value.cmd === 'model' || value.cmd === 'model-scope' ? '可重新点击或发 /model 重试。' : '可发 /tickets 重试。'
         text = imSummary(`命令未完成：${error instanceof Error ? error.message.slice(0, 120) : '执行失败'}。${hint}`)
       }
       store.atomic(() => {
         store.set(receipt, { text })
         this.host.outbox.send({
-          id: key(value.cmd === 'model' ? 'feishu-model-choice' : 'feishu-ticket-choice', event.token),
+          id: key(value.cmd === 'model' || value.cmd === 'model-scope' ? 'feishu-model-choice' : 'feishu-ticket-choice', event.token),
           kind: 'reply', text, channel: chatChannel,
         })
       })
@@ -313,7 +394,11 @@ export class FeishuCommands {
       let card: object
       if (actionKey === 'model') {
         const catalog = await this.host.context.sessionController.modelCatalog()
-        card = buildModelCard(catalog, store.settings().eval.model ?? catalog.default, request)
+        const currentSettings = store.settings()
+        card = buildModelCard(catalog, currentSettings.eval.model ?? catalog.default, request, {
+          worker: currentSettings.executor.model ?? catalog.default,
+          target: 'all',
+        })
       } else {
         card = this.ticketsCard({ filter: 'open', page: 1 }, request)
       }
@@ -340,10 +425,14 @@ export class FeishuCommands {
       const receipt = receipts(key('auto-model-card', options.requestKey))
       if (store.get(receipt)) return false
       const catalog = await this.host.context.sessionController.modelCatalog()
+      const currentSettings = store.settings()
       const request = randomUUID()
       store.set(cards(request), { actor: options.actorId, chatId: options.chatId, direct: options.direct, at: Date.now() })
       await this.host.sendModelCard({ id: options.requestKey, chatId: options.chatId },
-        buildModelCard(catalog, store.settings().eval.model ?? catalog.default, request))
+        buildModelCard(catalog, currentSettings.eval.model ?? catalog.default, request, {
+          worker: currentSettings.executor.model ?? catalog.default,
+          target: 'all',
+        }))
       store.set(receipt, { text: 'card sent' })
       return true
     })
@@ -354,8 +443,9 @@ export class FeishuCommands {
     if (trigger.source !== 'feishu') return false
     // Feishu puts the bot mention before the command. Do not strip arbitrary quoted text.
     const text = trigger.text.trim().replace(trigger.addressed === 'mention' ? /^@\S+\s+/ : /$^/, '')
-    const match = /^(\/?todo|\/model|\/mode|\/tickets?|\/status|\/overview|\/stop|\/end|\/retry|\/ask|\/ping|\/note|\/pause|\/resume|\/env|\/unlock|\/sync|\/h|\/help)(?:\s+([\s\S]*))?$/i.exec(text)
-    if (!match) {
+    const match = /^(\/?todo|\/models?|\/mode|\/switch-?model|\/tickets?|\/status|\/overview|\/stop|\/end|\/retry|\/ask|\/ping|\/note|\/pause|\/resume|\/env|\/unlock|\/sync|\/h|\/help)(?:\s+([\s\S]*))?$/i.exec(text)
+    const quickModel = match ? undefined : parseQuickModelCommand(text)
+    if (!match && !quickModel) {
       const fastStatus = parseFastStatusQuery(text)
       if (!fastStatus) return false
       const { store, sources, outbox } = this.host
@@ -385,15 +475,22 @@ export class FeishuCommands {
     // Thread subscriptions do NOT grant command privileges. Bots, unlisted people and unaddressed group messages cannot act.
     if (!trigger.human || !allowedSender(store.settings(), trigger.actor) || !trigger.addressed || !sources.scope(trigger).listened) return true
     if (!trigger.channel) return true
-    const rawCommand = match[1]!.toLowerCase(), rawArgs = (match[2] ?? '').trim()
+    const rawCommand = match ? match[1]!.toLowerCase() : '/model'
+    const rawArgs = match ? (match[2] ?? '').trim() : quickModel!.rawArgs
     const args = rawArgs.split(/\s+/).filter(Boolean)
-    if (rawCommand === '/model' && !rawArgs && this.host.sendModelCard) {
+    if (MODEL_COMMANDS.has(rawCommand) && !rawArgs && this.host.sendModelCard) {
       try {
         if (store.get(receipts(trigger.id))) return true
         const catalog = await this.host.context.sessionController.modelCatalog(), request = randomUUID()
+        const currentSettings = store.settings()
         const chatId = String(trigger.meta.chatId)
         store.set(cards(request), { actor: trigger.actor.id, chatId, direct: trigger.meta.direct === true, at: Date.now() })
-        await this.host.sendModelCard({ id: trigger.id, chatId }, buildModelCard(catalog, store.settings().eval.model ?? catalog.default, request))
+        await this.host.sendModelCard({ id: trigger.id, chatId }, buildModelCard(
+          catalog,
+          currentSettings.eval.model ?? catalog.default,
+          request,
+          { worker: currentSettings.executor.model ?? catalog.default, target: 'all' },
+        ))
         store.set(receipts(trigger.id), { text: 'card sent' })
       } catch (error) {
         this.host.outbox.send({ id: key('feishu-model-card-error', trigger.id), channel: { ...trigger.channel, address: { ...trigger.channel.address, delivery: 'chat' } },
@@ -439,7 +536,7 @@ export class FeishuCommands {
   private async dispatch(command: string, args: string[], rawArgs: string, triggerId: string): Promise<string> {
     if (command.replace(/^\//, '') === 'todo') return this.todo(args)
     if (command === '/h' || command === '/help') return HELP
-    if (command === '/model' || command === '/mode') return this.model(args, triggerId)
+    if (MODEL_COMMANDS.has(command)) return this.model(args, triggerId)
     if (command === '/tickets') return this.tickets(args)
     if (command === '/ticket') return args.length ? this.ticketDetail(args) : this.tickets([])
     if (command === '/status') return args.length ? this.ticketDetail(args) : this.overview()
@@ -709,16 +806,39 @@ export class FeishuCommands {
     const body = (await readFile(file, 'utf8')).replace(/<!--\s*walk-checkpoint\b[\s\S]*?-->/gi, '')
     return `TODO #${row[1]}\n${body}`
   }
+  private async parseModelArgs(args: string[]): Promise<{ provider: string; model: string; target: string }> {
+    const first = args[0]!
+    const slash = first.indexOf('/')
+    if (slash > 0 && slash < first.length - 1) {
+      if (args.length > 2) throw new Error('用法：/model <provider>/<model> [all|main|worker|工单ID]')
+      return { provider: first.slice(0, slash), model: first.slice(slash + 1), target: args[1] ?? 'all' }
+    }
+    if (args.length === 1 || (args.length === 2 && ['all', 'main', 'worker'].includes(args[1]!.toLowerCase()))) {
+      const catalog = await this.host.context.sessionController.modelCatalog()
+      const needle = first.toLowerCase()
+      const matches = catalog.groups.flatMap(group =>
+        group.models.filter(item => item.id.toLowerCase() === needle).map(item => ({ provider: group.id, model: item.id })),
+      )
+      if (matches.length === 1) return { ...matches[0]!, target: args[1]?.toLowerCase() ?? 'all' }
+      if (matches.length > 1) {
+        const candidates = matches.slice(0, 4).map(item => `${item.provider}/${item.model}`).join('、')
+        throw new Error(`模型 ${first} 匹配多个提供方（${candidates}），请用 /model <provider>/<model> 指定`)
+      }
+      if (args.length === 1) throw new Error(`未在模型目录中找到 ${first}，请发 /model 查看可用模型或使用 /model <provider>/<model>`)
+    }
+    if (args.length < 2 || args.length > 3) throw new Error('用法：/model <provider>/<model> [all|main|worker|工单ID]')
+    return { provider: args[0]!, model: args[1]!, target: args[2] ?? 'all' }
+  }
   private async model(args: string[], commandId: string): Promise<string> {
     const { context, store, settings, sessions, masterId } = this.host
     if (!args.length || args.length === 1 && /^\d+$/.test(args[0]!)) {
       const catalog = await context.sessionController.modelCatalog()
       const rows = catalog.groups.flatMap(group => group.models.map(model => `${group.id} ${model.id}`))
       const page = Math.max(1, Number(args[0] ?? 1)), size = 5
-      return `模型目录 ${page}/${Math.max(1, Math.ceil(rows.length / size))}\n${rows.slice((page - 1) * size, page * size).join('\n') || '无模型'}\n主：${JSON.stringify(store.settings().eval.model ?? catalog.default)}\n执行：${JSON.stringify(store.settings().executor.model ?? catalog.default)}\n切换：/model <provider> <model> [all|main|worker|工单ID]；翻页：/model <页码>`
+      return `模型目录 ${page}/${Math.max(1, Math.ceil(rows.length / size))}\n${rows.slice((page - 1) * size, page * size).join('\n') || '无模型'}\n主会话：${formatRoleModel(store.settings().eval.model ?? catalog.default)}\nWorker：${formatRoleModel(store.settings().executor.model ?? catalog.default)}\n一键切换：/model <provider>/<model> [all|main|worker|工单ID]；翻页：/model <页码>`
     }
-    if (args.length < 2 || args.length > 3) return HELP
-    const [provider, model, target = 'all'] = args as [string, string, string?]
+    const { provider, model, target: rawTarget } = await this.parseModelArgs(args)
+    const target = ['all', 'main', 'worker'].includes(rawTarget.toLowerCase()) ? rawTarget.toLowerCase() : rawTarget
     const chosen: RoleModel = { provider, model }
     // Validate locally via the provider configuration, never send a paid generation to test quota.
     await resolveRoleModel(context, chosen)
@@ -733,7 +853,7 @@ export class FeishuCommands {
       const current = settings.block(block)
       await settings.save(block, { ...(current.value as object), model: chosen }, current.revision, 'tool')
     }
-    let applied = 0
+    let masterApplied = 0, workerApplied = 0
     for (const id of ids) {
       const resolved = await context.sessionController.resolveAgent(id as SessionId)
       if ('error' in resolved) {
@@ -741,7 +861,8 @@ export class FeishuCommands {
         throw new Error(`Session ${id} 无法切换；默认模型可能已保存`)
       }
       await context.sessionController.selectModel({ sessionId: id as SessionId, ...chosen })
-      applied++
+      if (id === masterId) masterApplied++
+      else workerApplied++
       // SelectModel changes the next request. A budget backoff cannot observe it until its current wait ends.
       // Only a known budget retry is interrupted; productive turns/tools are never cancelled.
       if (sessions.modelRetry(id).model_retry) {
@@ -750,6 +871,11 @@ export class FeishuCommands {
           '操作者已切换模型，请从现有上下文继续未完成的工作；不要重复已经完成的副作用。', 'queue')
       }
     }
-    return `已切换 ${target} 为 ${provider}/${model}，已应用 ${applied} 个会话；新请求使用新模型，额度等待中的会话已请求继续。`
+    const applied = masterApplied + workerApplied
+    if (target === 'all') {
+      return `已切换主会话与 Worker 为 ${provider}/${model}（一键同步；默认已保存，主会话 ${masterApplied} 个、Worker ${workerApplied} 个）；新请求生效，额度等待中的会话已请求继续。`
+    }
+    const label = ticket ? `工单 ${ticket.id.slice(0, 8)}` : target === 'main' ? '主会话' : 'Worker'
+    return `已切换 ${label} 为 ${provider}/${model}，已应用 ${applied} 个会话；新请求使用新模型，额度等待中的会话已请求继续。`
   }
 }
