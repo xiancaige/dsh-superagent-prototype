@@ -15,7 +15,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runningAssignment } from '../src/core/index.ts'
 import { EXCLUSIVITY_FILE } from '../src/app/environment-exclusive.ts'
-import { phase2cHarness } from './fixtures/engine-harness.ts'
+import { phase2cHarness, trigger } from './fixtures/engine-harness.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -114,6 +114,26 @@ describe('phase 2 C in the Engine', () => {
     expect(h.tickets.holds(id)).toBe(false)
     const next = h.accept('2')
     expect(h.tickets.holds(next)).toBe(true)
+  })
+
+  it('releases the environment when a ticket is stopped via orchestrator_route (engine.decide stop)', async () => {
+    const h = phase2cHarness(dirWith())
+    const first = h.accept('1')
+    h.settle()
+    expect(h.tickets.holds(first)).toBe(true)
+    // Simulate a human stop message routed through orchestrator_route (`decide` with `kind: 'stop'`),
+    // which previously bypassed `Tickets.stop()` and left `tp-environment.lock` held forever.
+    const stopTrigger = trigger('9')
+    h.engine.receive(stopTrigger)
+    const decision = h.engine.decide(stopTrigger.id, { kind: 'stop', ticketId: first, reason: 'Operator asked to stop' })
+    expect(decision.kind).toBe('stop')
+    expect(h.repo.tickets.get(first)!.ended).toMatchObject({ by: 'human', outcome: 'stopped', reason: 'Operator asked to stop' })
+    await vi.waitFor(() => expect(h.tickets.holds(first)).toBe(false))
+    expect(h.broker.view().held).toBe(false)
+    expect(h.broker.view().lastRelease).toMatchObject({ reason: 'stopped', ticketId: first })
+    // The next ticket can acquire the environment without manual lock cleanup.
+    const second = h.accept('2')
+    expect(h.tickets.holds(second)).toBe(true)
   })
 })
 

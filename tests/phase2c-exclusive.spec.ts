@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   EnvironmentExclusivity, EnvironmentHeld, EnvironmentHeldBySelf, EXCLUSIVITY_FILE, environmentResources, leaseLive, readLease,
 } from '../src/app/environment-exclusive.ts'
-import { environmentPort } from '../src/app/ticketed-environment.ts'
+import { TicketedEnvironment, environmentPort } from '../src/app/ticketed-environment.ts'
 import { broker, ticketed, TP } from './fixtures/environment.ts'
 
 const roots: string[] = []
@@ -214,6 +214,27 @@ describe('phase 2 C ticket lifecycle', () => {
     tickets.acquire('ticket-a', 'Ticket A')
     expect(port.holds('ticket-a')).toBe(true)
     expect(port.describe('ticket-a')).toMatchObject({ ticketId: 'ticket-a', held: { at: expect.any(String) } })
+  })
+
+  it('deduplicates concurrent end() calls so editor stop and lock release run once without token mismatch', async () => {
+    const state = dir('state')
+    const instance = ownBroker('host-1', 100, pid => pid === 100, state)
+    let stopCalls = 0
+    let resolveStop!: () => void
+    const stopGate = new Promise<void>(resolve => { resolveStop = resolve })
+    const tickets = new TicketedEnvironment(instance, TP, {
+      stopEditor: async () => { stopCalls += 1; await stopGate },
+      ownsEditor: () => true,
+      directory: () => undefined,
+    })
+    tickets.acquire('ticket-a', 'Ticket A')
+    const p1 = tickets.end('ticket-a', { by: 'human', outcome: 'stopped' }, false)
+    const p2 = tickets.end('ticket-a', { by: 'human', outcome: 'stopped' }, false)
+    resolveStop()
+    expect(await Promise.all([p1, p2])).toEqual([true, true])
+    expect(stopCalls).toBe(1)
+    expect(tickets.holds('ticket-a')).toBe(false)
+    expect(instance.view().lastRelease).toMatchObject({ reason: 'stopped', ticketId: 'ticket-a' })
   })
 })
 

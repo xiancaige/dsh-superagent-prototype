@@ -45,6 +45,8 @@ export class TicketedEnvironment {
   private readonly leases = new Map<string, EnvironmentLease>()
   /** The TP editor each ticket started in this process, so a stop reaches exactly that PID. */
   private readonly editorPids = new Map<string, number | undefined>()
+  /** In-flight `end()` promises by ticket id so concurrent release triggers share one editor-stop/release. */
+  private readonly ending = new Map<string, Promise<boolean>>()
 
   constructor(readonly broker: EnvironmentExclusivity, private readonly environment: TpEnvironment, private readonly host: TicketedEnvironmentHost) {}
 
@@ -185,6 +187,8 @@ export class TicketedEnvironment {
    * @returns whether this call released the environment.
    */
   async end(ticketId: string, ended: { by: 'executor' | 'human'; outcome: string }, acceptancePassed: boolean): Promise<boolean> {
+    const inflight = this.ending.get(ticketId)
+    if (inflight) return inflight
     const lease = this.lease(ticketId)
     if (!lease) return false
     // The ticket's work is complete and its acceptance passed: `acceptance`. A person stopping it:
@@ -194,10 +198,14 @@ export class TicketedEnvironment {
       ? (acceptancePassed ? 'acceptance' : undefined)
       : ['stopped', 'dropped', 'merged', 'closed'].includes(ended.outcome) ? 'stopped' : undefined
     if (!reason) return false
-    await this.stopEditor(ticketId)
-    lease.release(reason, ticketId)
-    this.leases.delete(ticketId)
-    return true
+    const task = (async () => {
+      await this.stopEditor(ticketId)
+      lease.release(reason, ticketId)
+      this.leases.delete(ticketId)
+      return true
+    })()
+    this.ending.set(ticketId, task)
+    try { return await task } finally { this.ending.delete(ticketId) }
   }
 }
 

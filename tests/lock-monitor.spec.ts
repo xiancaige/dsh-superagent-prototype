@@ -322,6 +322,73 @@ describe('LockOwnerMonitor', () => {
       expect(health.get()).toMatchObject({ state: 'ready', detail: 'No lock held' })
     } finally { store.close() }
   })
+
+  it('auto-reclaims tp-environment.lock left by an ended ticket and falls back to alerting if reclaim fails', async () => {
+    const dir = tempDir()
+    const store = new Store(join(dir, 'db.sqlite'))
+    try {
+      const ended = makeTicket({
+        id: '47a37b2a0e62ca893b0ffe301a0a5466',
+        ended: { at: '2026-12-01T06:03:19.701Z', by: 'human', outcome: 'stopped' },
+      })
+      store.tickets.save(ended)
+      const envFile = join(dir, 'tp-environment.lock')
+      writeFileSync(envFile, JSON.stringify(makeLease(ended.id)))
+      const board = new HealthBoard()
+      const health = board.claim('lockMonitor', { state: 'ready', detail: 'No lock held' })
+      const relays: Array<{ id: string; text: string }> = []
+      const reclaim = vi.fn<(ticketId: string) => Promise<{ released: boolean; error?: string }>>()
+      const { ctx } = fakeContext([])
+      let nowMs = Date.parse('2026-12-01T06:05:00.000Z')
+
+      const endedReport: LockMonitorReport = {
+        checkedAt: new Date(nowMs).toISOString(), status: 'dead', locked: true,
+        locks: [{
+          lock: 'tp-environment.lock', file: envFile, status: 'dead', reasonCode: 'ticket_ended',
+          detail: `Ticket ${ended.id.slice(0, 8)} already ended (stopped) at ${ended.ended!.at} but still holds tp-environment.lock`,
+          holder: { kind: 'ticket', id: ended.id, label: ended.title, pid: process.pid, pidAlive: true },
+        }],
+        issues: [{
+          lock: 'tp-environment.lock', status: 'dead', reasonCode: 'ticket_ended',
+          detail: `Ticket ${ended.id.slice(0, 8)} already ended (stopped) at ${ended.ended!.at} but still holds tp-environment.lock`,
+          ticketId: ended.id, stateSignature: 'ended-sig-1',
+        }],
+      }
+
+      const monitor = new LockOwnerMonitor({
+        context: ctx, store,
+        sessions: { relay: (id, text) => { relays.push({ id, text }) } },
+        health, stateDir: dir,
+        envBroker: () => ({ file: envFile, read: () => undefined, liveRecord: () => false }),
+        sourceLock: () => ({ available: true, locked: false }),
+        reclaimEndedEnvironment: reclaim,
+        runScript: async () => endedReport,
+        configured: () => true, paused: () => false, closing: () => false,
+        now: () => nowMs,
+      })
+
+      // 1. Auto-reclaim fails (e.g. editor could not be stopped) -> stays error and alerts with failure reason.
+      reclaim.mockResolvedValueOnce({ released: false, error: 'editor refused to stop' })
+      await monitor.tick()
+      expect(reclaim).toHaveBeenCalledWith(ended.id)
+      expect(health.get()?.state).toBe('error')
+      expect(relays).toHaveLength(1)
+      expect(JSON.parse(relays[0]!.text)).toMatchObject({
+        kind: 'lock_owner_alert',
+        reason_code: 'ticket_ended',
+        detail: expect.stringContaining('editor refused to stop'),
+      })
+
+      // 2. Next sweep succeeds -> lock reclaimed, health restored to ready, no second alert.
+      nowMs += 60_000
+      reclaim.mockResolvedValueOnce({ released: true })
+      const updated = await monitor.tick()
+      expect(reclaim).toHaveBeenCalledTimes(2)
+      expect(updated).toMatchObject({ status: 'unlocked', locked: false, issues: [] })
+      expect(health.get()).toMatchObject({ state: 'ready', detail: expect.stringContaining('Auto-reclaimed') })
+      expect(relays).toHaveLength(1)
+    } finally { store.close() }
+  })
 })
 
 describe('scripts/check-lock-owner.mjs', () => {

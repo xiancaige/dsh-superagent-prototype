@@ -154,7 +154,11 @@ export class Engine {
    * ticket's worker still decides the Trigger and the outcome is not a stop, or an inferred candidate is accepted outside `auto`
    * mode or without enabled matching rules.
    */
-  decide(triggerId: string, outcome: Outcome): Decision { return this.repo.atomic(() => this.evals.decide(triggerId, outcome)) }
+  decide(triggerId: string, outcome: Outcome): Decision {
+    const decision = this.repo.atomic(() => this.evals.decide(triggerId, outcome))
+    if (decision.kind === 'stop' && decision.ticketId) this.testRuns.get(decision.ticketId)?.abort()
+    return decision
+  }
   /**
    * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
    * Input with the routing note, and the Eval that holds the Trigger ends, since the ticket has it now; the other Triggers of
@@ -217,9 +221,6 @@ export class Engine {
   stopTicket(ticketId: string, reason?: string): Ticket {
     const ticket = this.repo.atomic(() => this.tickets.stop(ticketId, reason))
     this.testRuns.get(ticketId)?.abort()
-    // Phase 2 C: a stopped ticket is one of the facts that gives the environment back; the host stops
-    // the editor it started before the lock goes to the next holder.
-    this.releaseEnvironment(ticket, { by: 'human', outcome: 'stopped' })
     return ticket
   }
   /**
@@ -365,16 +366,6 @@ export class Engine {
   /** Report a phase 2 C event; the Engine is no EnginePart, so it raises the event itself. */
   private raise<K extends 'ticket.handover' | 'ticket.exclusive'>(type: K, data: DomainEvents[K]): void {
     this.options.emit?.({ type, at: new Date().toISOString(), data } as DomainEvent)
-  }
-  /** Give the environment back after a person stopped the ticket: `TicketedEnvironment.end` decides the reason from that fact. */
-  private releaseEnvironment(ticket: Ticket, fallback: { by: TicketEndBy; outcome: TicketOutcome }): void {
-    const environments = this.options.environments
-    if (!environments?.end) return
-    const ended = ticket.ended ? { by: ticket.ended.by, outcome: ticket.ended.outcome } : fallback
-    void environments.end(ticket.id, ended, false)
-      .then(released => { if (released) this.tickets.resumeEnvironmentWaiter() },
-        error => this.raise('ticket.handover', { ticketId: ticket.id, handedOver: false,
-          error: `The environment release failed: ${error instanceof Error ? error.message : String(error)}` }))
   }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled

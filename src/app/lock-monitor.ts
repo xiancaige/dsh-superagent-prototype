@@ -124,6 +124,8 @@ export interface LockMonitorHost {
   webPort?: () => number | undefined
   envBroker?: () => Pick<EnvironmentExclusivity, 'read' | 'liveRecord' | 'file'> | undefined
   sourceLock?: () => SourceLockStatus
+  /** Safely releases `tp-environment.lock` still held by an ended (non-delivery) ticket after `endedGraceMs`. */
+  reclaimEndedEnvironment?: (ticketId: string) => Promise<{ released: boolean; error?: string }>
   inspectLocks?: () => Promise<LockMonitorReport>
   runScript?: (args: readonly string[], signal?: AbortSignal) => Promise<LockMonitorReport>
   configured(): boolean
@@ -576,14 +578,45 @@ export class LockOwnerMonitor {
       return report
     }
 
+    const remainingIssues: LockMonitorIssue[] = []
+    const reclaimedTickets: string[] = []
+    for (const issue of report.issues) {
+      if (issue.lock === 'tp-environment.lock' && issue.reasonCode === 'ticket_ended' && issue.ticketId && this.host.reclaimEndedEnvironment) {
+        try {
+          const reclaimed = await this.host.reclaimEndedEnvironment(issue.ticketId)
+          if (reclaimed.released) {
+            reclaimedTickets.push(issue.ticketId.slice(0, 8))
+            this.alerted.delete(`${issue.lock}:${issue.ticketId}:${issue.reasonCode}`)
+            continue
+          }
+          remainingIssues.push(reclaimed.error ? { ...issue, detail: `${issue.detail} (auto-reclaim failed: ${reclaimed.error})` } : issue)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          remainingIssues.push({ ...issue, detail: `${issue.detail} (auto-reclaim failed: ${message})` })
+        }
+      } else {
+        remainingIssues.push(issue)
+      }
+    }
+
+    if (!remainingIssues.length && reclaimedTickets.length) {
+      const remainingLocks = report.locks.filter(item => !(item.lock === 'tp-environment.lock' && item.reasonCode === 'ticket_ended'))
+      const status: LockOwnerStatus = !remainingLocks.length ? 'unlocked' : 'alive'
+      const updated: LockMonitorReport = { checkedAt: report.checkedAt, status, locked: remainingLocks.length > 0, locks: remainingLocks, issues: [] }
+      this.latest = updated
+      this.alerted.clear()
+      this.host.health.set({ state: 'ready', detail: `Auto-reclaimed tp-environment.lock from ended ticket ${reclaimedTickets.join(', ')}`, at: report.checkedAt })
+      return updated
+    }
+
     this.host.health.set({
       state: 'error',
-      detail: report.issues.map(issue => issue.detail).join('; '),
+      detail: remainingIssues.map(issue => issue.detail).join('; '),
       at: report.checkedAt,
     })
 
     const cooldownMs = this.host.alertCooldownMs ?? LOCK_ALERT_COOLDOWN_MS
-    for (const issue of report.issues) {
+    for (const issue of remainingIssues) {
       const alertKey = `${issue.lock}:${issue.ticketId ?? issue.holderLabel ?? 'unknown'}:${issue.reasonCode}`
       const prev = this.alerted.get(alertKey)
       if (prev && prev.signature === issue.stateSignature && nowMs - prev.at < cooldownMs) continue

@@ -409,6 +409,11 @@ export class Runtime extends Service implements SourceHost {
         webPort: () => ctx.webServer?.port,
         envBroker: () => runtime.environmentHosted?.broker,
         sourceLock: () => runtime.sourceLockStatus(),
+        reclaimEndedEnvironment: async ticketId => {
+          const result = await runtime.engine.releaseEndedEnvironment(ticketId)
+          if (result.released) runtime.passes.request()
+          return result
+        },
         configured: () => setup.configured(), paused: () => this.paused(), closing: () => this.closing(),
       })
       const { assessor, executor } = this

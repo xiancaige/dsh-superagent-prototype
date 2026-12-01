@@ -364,10 +364,11 @@ export class Tickets extends EnginePart {
    * @throws UserError when the ticket is unknown.
    */
   stop(ticketId: string, reason?: string): Ticket {
+    const wasLive = liveTicket(this.require(ticketId))
     this.end(ticketId, 'human', 'stopped', this.now(), reason)
     const ticket = this.require(ticketId)
-    // A stop is a person's fact even when the ticket had already ended: the environment it held comes back.
-    if (ticket.ended?.outcome === 'stopped' && this.environments()) this.endEnvironment(ticketId, { by: 'human', outcome: 'stopped' })
+    // A stop is a person's fact even when the ticket had already ended: retry releasing any environment it still holds.
+    if (!wasLive && ticket.ended?.outcome === 'stopped' && this.environments()) this.endEnvironment(ticketId, { by: 'human', outcome: 'stopped' })
     return ticket
   }
   /**
@@ -575,9 +576,9 @@ export class Tickets extends EnginePart {
     const unpublished = outcome === 'completed' ? this.options.publication?.(ticket) : undefined
     if (unpublished) throw new Error(`Completion refused: the ticket's work is not published to the remote. ${unpublished}`)
     const completed = outcome === 'completed'
-    // A stop here releases with its own fact; a confirmed completion is released by the host's completion; any
-    // other end is the work ending by itself, so the host releases for that fact too (see `endEnvironment`).
-    const releases = by === 'human' ? undefined : this.environments()
+    // Any ticket end (executor completion/drop/merge/close or human stop, including orchestrator_route stop)
+    // releases the environment it holds (see `endEnvironment`).
+    const releases = this.environments()
     if (outcome === 'completed' || outcome === 'merged' || outcome === 'closed') assertTicketValidated(ticket)
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
