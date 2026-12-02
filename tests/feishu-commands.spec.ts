@@ -41,6 +41,35 @@ it('renders an interactive JSON 2.0 model-selection card with provider/model cal
   expect(button.text?.content).toContain('provider / model')
   expect(button.behaviors?.[0]?.value).toEqual({ cmd: 'model', provider: 'provider', model: 'model' })
 })
+it('does not advertise unavailable operators in help or ticket cards and makes old card actions inert', async () => {
+  const { host, trigger, replies } = fixture()
+  const ticket = { id: 'ticket', title: 'Example', updatedAt: '2026-12-01', assignments: [], inputs: [], threads: [] }
+  host.store.tickets.list = () => [ticket as never]
+  const cards: any[] = []
+  host.sendModelCard = async (_target, card) => { cards.push(card) }
+  const commands = new FeishuCommands(host)
+  await commands.receive(trigger('/help', 'om_help'))
+  expect(replies[0]!.text).toContain('/model')
+  expect(replies[0]!.text).toContain('/resume')
+  expect(replies[0]!.text).not.toMatch(/\/(stop|retry|ask|note|env)\b/)
+  for (const name of ['stop', 'end', 'retry', 'ask', 'ping', 'note', 'env']) {
+    const op = trigger(`/${name} ticket`, `om_${name}`)
+    expect(await commands.receive(op)).toBe(true)
+    expect(replies.at(-1)!.text).toContain('已下线')
+  }
+  await commands.receive(trigger('/tickets card', 'om_list'))
+  await commands.receive(trigger('/ticket ticket card', 'om_detail'))
+  expect(replies).toHaveLength(8)
+  expect(cards).toHaveLength(2)
+  for (const card of cards) {
+    const actions = card.body.elements.flatMap((el: any) => el.behaviors?.map((b: any) => b.value) ?? [])
+    expect(actions.length).toBeGreaterThan(0)
+    expect(actions.some((value: any) => ['stop', 'retry', 'ask'].includes(value.action))).toBe(false)
+    const prior = actions[0]
+    expect(await commands.cardAction(modelCardAction({ type: 'card.action.trigger', operator_id: 'ou_operator',
+      chat_id: 'oc_chat', token: prior.action, action_value: JSON.stringify({ ...prior, action: 'stop', ticketId: 'ticket' }) }))).toBe(false)
+  }
+})
 it('uses the legacy callback shape and preserves owner checks before model selection', async () => {
   const { host, trigger, selectModel, save } = fixture()
   const command = new FeishuCommands(host)

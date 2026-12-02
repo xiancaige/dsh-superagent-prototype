@@ -7,14 +7,13 @@ import { readFile, realpath } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { resolve, relative, isAbsolute } from 'node:path'
-import { canRetry, key, latestReport, liveTicket, runningAssignment, threadKey, ticketStage, type EngineForMainSession, type EngineForPeople, type Ticket,
+import { key, latestReport, liveTicket, runningAssignment, threadKey, ticketStage, type Ticket,
   type TicketOutcome, type Trigger } from '../core/index.ts'
 import { allowedSender, type RoleModel } from '../policy.ts'
 import { family } from '../kv.ts'
 import { resolveRoleModel } from './role-models.ts'
-import { IM_WORDS, imSummary, wordCount } from '../infra/text.ts'
+import { imSummary } from '../infra/text.ts'
 import { pullOf } from '../sources/github-pull.ts'
-import type { EnvironmentExclusivityView } from './environment-exclusive.ts'
 import type { ForceUnlockResponse, SourceLockStatus } from './source-lock.ts'
 import type { Store } from './store.ts'
 import type { Settings } from './settings.ts'
@@ -80,7 +79,7 @@ const callbackSchema = z.object({ token: z.string().min(1), operator: z.object({
       target: z.enum(['all', 'main', 'worker']).optional() }).strict(),
     z.object({ cmd: z.literal('model-scope'), request: z.string(), target: z.enum(['all', 'main', 'worker']) }).strict(),
     z.object({ cmd: z.literal('ticket'), request: z.string(),
-      action: z.enum(['list', 'detail', 'stop', 'retry', 'ask', 'pause', 'resume']),
+      action: z.enum(['list', 'detail', 'pause', 'resume']),
       ticketId: z.string().min(1).optional(),
       filter: z.enum(TICKET_FILTERS).optional(),
       page: z.number().int().min(1).optional() }).strict(),
@@ -125,7 +124,7 @@ export function buildModelCard(
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: MODEL_CARD_TITLES[target] } }, body: { elements } }
 }
 export function buildTicketsCard(all: readonly Ticket[], options: { filter?: TicketCommandFilter; page?: number; paused?: boolean;
-  maxWorkers?: number; env?: EnvironmentExclusivityView; request?: string } = {}): object {
+  maxWorkers?: number; request?: string } = {}): object {
   const filter = options.filter ?? 'open'
   const sorted = newestTickets(all)
   const filtered = sorted.filter(t => filter === 'all' ? true : filter === 'open' ? liveTicket(t) : ticketStage(t).stage === filter)
@@ -133,11 +132,10 @@ export function buildTicketsCard(all: readonly Ticket[], options: { filter?: Tic
   const page = Math.min(Math.max(1, options.page ?? 1), pages)
   const slice = filtered.slice((page - 1) * TICKET_CARD_PAGE_SIZE, page * TICKET_CARD_PAGE_SIZE)
   const openCount = sorted.filter(liveTicket).length
-  const envText = options.env ? (options.env.held ? `环境锁：${options.env.holder?.label ?? '占用'}` : '环境锁：空闲') : ''
   const req = options.request ? { request: options.request } : {}
   const elements: Record<string, unknown>[] = [{
     tag: 'markdown',
-    content: `状态：${options.paused ? '已暂停' : '运行中'} | 进行中 ${openCount} / 全部 ${sorted.length}${options.maxWorkers ? ` | 槽位上限 ${options.maxWorkers}` : ''}${envText ? ` | ${envText}` : ''}\n筛选：${FILTER_LABELS[filter]}（第 ${page}/${pages} 页，共 ${filtered.length} 个）`,
+    content: `状态：${options.paused ? '已暂停' : '运行中'} | 进行中 ${openCount} / 全部 ${sorted.length}${options.maxWorkers ? ` | 槽位上限 ${options.maxWorkers}` : ''}\n筛选：${FILTER_LABELS[filter]}（第 ${page}/${pages} 页，共 ${filtered.length} 个）`,
   }]
   if (!slice.length) {
     elements.push({ tag: 'markdown', content: filter === 'open' ? '当前无进行中工单，可点下方查看全部工单。' : '暂无符合条件的工单。' })
@@ -157,22 +155,6 @@ export function buildTicketsCard(all: readonly Ticket[], options: { filter?: Tic
       type: 'default', width: 'fill',
       behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'detail', ticketId: ticket.id, ...req } }],
     })
-    if (liveTicket(ticket)) {
-      elements.push({
-        tag: 'button',
-        text: { tag: 'plain_text', content: `停止 ${ticket.id.slice(0, 8)}`.slice(0, 40) },
-        type: 'danger', width: 'fill',
-        behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'stop', ticketId: ticket.id, ...req } }],
-      })
-    }
-    if (canRetry(ticket)) {
-      elements.push({
-        tag: 'button',
-        text: { tag: 'plain_text', content: `重试 ${ticket.id.slice(0, 8)}`.slice(0, 40) },
-        type: 'primary', width: 'fill',
-        behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'retry', ticketId: ticket.id, ...req } }],
-      })
-    }
   }
   if (filter !== 'all') {
     elements.push({ tag: 'button', text: { tag: 'plain_text', content: '查看全部工单' }, type: 'default', width: 'fill',
@@ -212,18 +194,6 @@ export function buildTicketDetailCard(ticket: Ticket, request?: string): object 
     `更新：${ticket.updatedAt}`,
   ]
   const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: lines.join('\n') }]
-  if (liveTicket(ticket)) {
-    elements.push({ tag: 'button', text: { tag: 'plain_text', content: '停止工单' }, type: 'danger', width: 'fill',
-      behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'stop', ticketId: ticket.id, ...req } }] })
-    if (ticketStage(ticket).stage === 'idle') {
-      elements.push({ tag: 'button', text: { tag: 'plain_text', content: '催问状态' }, type: 'default', width: 'fill',
-        behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'ask', ticketId: ticket.id, ...req } }] })
-    }
-  }
-  if (canRetry(ticket)) {
-    elements.push({ tag: 'button', text: { tag: 'plain_text', content: '重试工单' }, type: 'primary', width: 'fill',
-      behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'retry', ticketId: ticket.id, ...req } }] })
-  }
   elements.push({ tag: 'button', text: { tag: 'plain_text', content: '返回工单列表' }, type: 'default', width: 'fill',
     behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'list', filter: 'open', page: 1, ...req } }] })
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: `工单 ${ticket.id.slice(0, 8)}` } }, body: { elements } }
@@ -258,7 +228,7 @@ export function parseQuickModelCommand(raw: string): { rawArgs: string } | undef
   return QUICK_MODEL_ARGS_RE.test(rawArgs) ? { rawArgs } : undefined
 }
 const MODEL_COMMANDS = new Set(['/model', '/mode', '/models', '/switch-model', '/switchmodel'])
-const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态；/stop <ID> [原因] 结束；/retry <ID> 重试；/ask <ID> 催报；/note <ID> <内容> 备注。控制：/status 总览；/pause|/resume 暂停恢复；/env 环境锁；/unlock [force] 解锁源工程；/sync 名单；/todo [编号]；/model [provider/model] 或 切换模型 一键切主/Worker模型。'
+const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态。控制：/status 总览；/pause|/resume 暂停恢复；/unlock [force] 解锁源工程；/sync 名单；/todo [编号]；/model [provider/model] 或 切换模型 一键切主/Worker模型。'
 export interface FeishuCommandsHost {
   context: Context
   store: Store
@@ -270,9 +240,6 @@ export interface FeishuCommandsHost {
   /** Explicit project root; never infer a random workspace from the host registry. */
   root?: string
   sendModelCard?(target: ModelCardTarget, card: object): Promise<void>
-  engine?: Pick<EngineForPeople, 'stopTicket' | 'retryTicket' | 'handOverEnvironment' | 'releaseEndedEnvironment'>
-    & Pick<EngineForMainSession, 'requestStatus' | 'note'>
-  environment?(): EnvironmentExclusivityView
   sourceLock?(): SourceLockStatus
   unlockSourceLock?(input: { force?: boolean; retryBlocked?: boolean }): ForceUnlockResponse
 }
@@ -520,7 +487,7 @@ export class FeishuCommands {
     let response = store.get(receipt)?.text
     if (response === undefined) {
       try {
-        response = await this.dispatch(rawCommand, args, rawArgs, trigger.id)
+        response = await this.dispatch(rawCommand, args, trigger.id)
       } catch (error) {
         // Errors are not silently converted into successful selections. No secrets or CLI diagnostics in IM.
         response = `命令未完成：${error instanceof Error ? error.message.slice(0, 180) : '执行失败'}。可重发命令重试。`
@@ -533,7 +500,7 @@ export class FeishuCommands {
     }
     return true
   }
-  private async dispatch(command: string, args: string[], rawArgs: string, triggerId: string): Promise<string> {
+  private async dispatch(command: string, args: string[], triggerId: string): Promise<string> {
     if (command.replace(/^\//, '') === 'todo') return this.todo(args)
     if (command === '/h' || command === '/help') return HELP
     if (MODEL_COMMANDS.has(command)) return this.model(args, triggerId)
@@ -541,16 +508,12 @@ export class FeishuCommands {
     if (command === '/ticket') return args.length ? this.ticketDetail(args) : this.tickets([])
     if (command === '/status') return args.length ? this.ticketDetail(args) : this.overview()
     if (command === '/overview') return this.overview()
-    if (command === '/stop' || command === '/end') return this.stop(args, rawArgs)
-    if (command === '/retry') return this.retry(args)
-    if (command === '/ask' || command === '/ping') return this.ask(args)
-    if (command === '/note') return this.note(args, rawArgs)
     if (command === '/pause') return this.pause(true)
     if (command === '/resume') return this.pause(false)
-    if (command === '/env') return this.env(args)
     if (command === '/unlock') return this.unlock(args)
     if (command === '/sync') return this.sync(args)
-    return HELP
+    // Consume retired operator commands rather than sending them to ordinary LLM intake.
+    return '该飞书命令已下线。发 /help 查看可用命令。'
   }
   private fastStatusReply(trigger: Trigger, explicitTarget?: string): string {
     const ticket = explicitTarget
@@ -600,10 +563,6 @@ export class FeishuCommands {
       : ticket.ended ? `结果：${OUTCOME_LABELS[ticket.ended.outcome]}` : '暂无阶段汇报'
     return `工单 ${ticket.id.slice(0, 8)} [${ticketStateText(ticket)}${timing}] ${singleLine(ticket.title, 28)}\n${detail}`
   }
-  private requireEngine() {
-    if (!this.host.engine) throw new Error('工单管理引擎未就绪')
-    return this.host.engine
-  }
   private allTickets(): Ticket[] {
     const { tickets } = this.host.store
     const list = typeof tickets.list === 'function' ? tickets.list() : tickets.open()
@@ -637,7 +596,7 @@ export class FeishuCommands {
     const settings = this.host.store.settings()
     return buildTicketsCard(this.allTickets(), {
       ...options, paused: settings.paused, maxWorkers: settings.executor.maxWorkers,
-      ...this.host.environment ? { env: this.host.environment() } : {}, request,
+      request,
     })
   }
   private async ticketCardAction(value: Extract<z.infer<typeof callbackSchema>['action']['value'], { cmd: 'ticket' }>): Promise<string> {
@@ -646,9 +605,6 @@ export class FeishuCommands {
     if (value.action === 'list') return this.tickets([value.filter ?? 'open', String(value.page ?? 1)])
     if (!value.ticketId) throw new Error('缺少工单ID')
     if (value.action === 'detail') return this.ticketDetail([value.ticketId])
-    if (value.action === 'stop') return this.stop([value.ticketId, '飞书卡片停止'], `${value.ticketId} 飞书卡片停止`)
-    if (value.action === 'retry') return this.retry([value.ticketId])
-    if (value.action === 'ask') return this.ask([value.ticketId])
     return HELP
   }
   private tickets(args: string[]): string {
@@ -664,7 +620,7 @@ export class FeishuCommands {
     const items = filtered.slice((current - 1) * TICKET_PAGE_SIZE, current * TICKET_PAGE_SIZE)
     const rows = items.map((ticket, index) =>
       `${(current - 1) * TICKET_PAGE_SIZE + index + 1}. ${ticket.id.slice(0, 8)} [${ticketStateText(ticket)}] ${singleLine(ticket.title, 20)}`)
-    return `工单列表(${FILTER_LABELS[filter]}) ${current}/${pages} 共${filtered.length}个\n${rows.join('\n')}\n详情：/ticket <ID>；结束：/stop <ID>`
+    return `工单列表(${FILTER_LABELS[filter]}) ${current}/${pages} 共${filtered.length}个\n${rows.join('\n')}\n详情：/ticket <ID>`
   }
   private ticketDetail(args: string[]): string {
     if (args.length !== 1) return '用法：/ticket <工单ID或前缀>'
@@ -679,10 +635,6 @@ export class FeishuCommands {
       ...ticket.delivery ? [`投递失败：${singleLine(ticket.delivery.error, 50)}`] : [],
       ...report ? [`回报(${report.state})：${singleLine(report.summary, 50)}`] : [],
     ]
-    if (liveTicket(ticket)) {
-      const ops = [`/stop ${ticket.id.slice(0, 8)}`, ...canRetry(ticket) ? [`/retry ${ticket.id.slice(0, 8)}`] : []]
-      lines.push(`操作：${ops.join(' | ')}`)
-    }
     return lines.join('\n')
   }
   private overview(): string {
@@ -696,8 +648,6 @@ export class FeishuCommands {
       else if (stage.stage === 'working' && stage.action === 'queued') queued++
       else working++
     }
-    const env = this.host.environment?.()
-    const envLine = env ? (env.held ? `环境锁：${env.holder?.label} (${env.holder?.id.slice(0, 8)})` : '环境锁：空闲') : undefined
     const lock = this.host.sourceLock?.()
     const lockLine = lock?.locked
       ? `源工程锁：${lock.holder?.op ?? '未知'} PID ${lock.holder?.pid ?? '?'}${lock.pidAlive === false ? '（进程已结束）' : ''}，可用 /unlock force 解锁`
@@ -705,64 +655,14 @@ export class FeishuCommands {
     return [
       `Superagent：${settings.paused ? '已暂停' : '运行中'} | 槽位上限 ${settings.executor.maxWorkers}`,
       `工单：进行中 ${open.length}（执行 ${working}/排队 ${queued}/待人工 ${person}/空闲 ${idle}），已结束 ${all.length - open.length}`,
-      ...envLine ? [envLine] : [],
       ...lockLine ? [lockLine] : [],
       `列表：/tickets；暂停：${settings.paused ? '/resume' : '/pause'}`,
     ].join('\n')
-  }
-  private stop(args: string[], rawArgs: string): string {
-    if (!args.length) return '用法：/stop <工单ID或前缀> [原因]'
-    const ticket = this.resolveTicket(args[0]!)
-    if (!liveTicket(ticket)) return `工单 ${ticket.id.slice(0, 8)} 已结束（${ticketStateText(ticket)}），无需重复停止。`
-    const reason = rawArgs.slice(args[0]!.length).trim()
-    this.requireEngine().stopTicket(ticket.id, reason || '飞书操作者停止')
-    return `已停止工单 ${ticket.id.slice(0, 8)}：${singleLine(ticket.title, 30)}${reason ? `（原因：${singleLine(reason, 30)}）` : ''}`
-  }
-  private retry(args: string[]): string {
-    if (args.length !== 1) return '用法：/retry <工单ID或前缀>'
-    const ticket = this.resolveTicket(args[0]!)
-    this.requireEngine().retryTicket(ticket.id)
-    return `已重试工单 ${ticket.id.slice(0, 8)}：${singleLine(ticket.title, 30)}，新派工已入队。`
-  }
-  private ask(args: string[]): string {
-    if (args.length !== 1) return '用法：/ask <工单ID或前缀>'
-    const ticket = this.resolveTicket(args[0]!)
-    const asked = this.requireEngine().requestStatus(ticket.id)
-    return asked ? `已向工单 ${ticket.id.slice(0, 8)} 发送状态催报请求。`
-      : `工单 ${ticket.id.slice(0, 8)} 当前状态为「${ticketStateText(ticket)}」，仅等待状态可催报。`
-  }
-  private note(args: string[], rawArgs: string): string {
-    if (args.length < 2) return '用法：/note <工单ID或前缀> <内容>'
-    const text = rawArgs.slice(args[0]!.length).trim()
-    if (!text) return '用法：/note <工单ID或前缀> <内容>'
-    if (wordCount(text) > IM_WORDS) throw new Error(`备注不能超过 ${IM_WORDS} 词`)
-    const ticket = this.resolveTicket(args[0]!)
-    this.requireEngine().note(ticket.id, text)
-    return `已向工单 ${ticket.id.slice(0, 8)} 发送备注。`
   }
   private async pause(paused: boolean): Promise<string> {
     await this.host.settings.pause(paused, 'tool')
     return paused ? '已暂停 Superagent 调度（停止新评估、派工与回复发送，仍接收消息）。发 /resume 恢复。'
       : '已恢复 Superagent 调度。'
-  }
-  private async env(args: string[]): Promise<string> {
-    if (!args.length) {
-      if (!this.host.environment) return '当前部署未配置环境锁查询。'
-      const view = this.host.environment()
-      if (view.held) return `环境锁占用中：${view.holder?.label} (${view.holder?.id.slice(0, 8)})，自 ${view.acquiredAt}`
-      return `环境锁空闲。${view.lastRelease ? `上次释放：${view.lastRelease.reason} (${view.lastRelease.holder})` : ''}`
-    }
-    const [action, target] = args
-    if (args.length !== 2 || (action !== 'handover' && action !== 'release')) return '用法：/env 或 /env handover <ID> 或 /env release <ID>'
-    const ticket = this.resolveTicket(target!)
-    if (action === 'handover') {
-      const result = await this.requireEngine().handOverEnvironment(ticket.id)
-      return result.handedOver ? `已交接工单 ${ticket.id.slice(0, 8)} 的环境锁（导出 ${result.files} 个文件）。`
-        : `环境锁交接未完成：${result.error ?? '未知原因'}`
-    }
-    const result = await this.requireEngine().releaseEndedEnvironment(ticket.id)
-    return result.released ? `已释放已结束工单 ${ticket.id.slice(0, 8)} 的环境锁。`
-      : `环境锁释放失败：${result.error ?? '未知原因'}`
   }
   private unlock(args: string[]): string {
     if (args.length > 1 || (args[0] && args[0] !== 'force' && args[0] !== '--force' && args[0] !== 'status')) {
