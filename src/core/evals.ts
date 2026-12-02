@@ -3,7 +3,7 @@ import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { liveTicket, threadKey } from './model.ts'
 import type { Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
-import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
+import type { AssessmentOutcome, Candidate, Policy, SplitAcceptance } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
@@ -11,7 +11,8 @@ import type { Tickets } from './tickets.ts'
 /** An outcome for the Eval that holds a Trigger; `evalId` names the Eval it was judged for, so a later Eval refuses it. */
 export type Outcome = AssessmentOutcome & { evalId?: string }
 /** What an Eval ends with, as its Decision records it. */
-interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string; mandate?: Mandate }
+interface Finished { kind: DecisionKind; reason: Reason[]; audit?: Record<string, unknown>; ticketId?: string;
+  roleTickets?: Decision['roleTickets']; mandate?: Mandate }
 /** An outcome's reason: a code it carries, else the words its assessor or person wrote. */
 const reasonOf = (reason: string | Reason): Reason[] => [typeof reason === 'string' ? said(reason) : reason]
 const stronger = (a: Strength, b: Strength): Strength => a === 'explicit' || b === 'explicit' ? 'explicit' : 'inferred'
@@ -153,6 +154,43 @@ export class Evals extends EnginePart {
       throw new UserError('notExplicit')
     }
     return this.decideEval(thread, evaluation, outcome)
+  }
+  /** Decide one explicit candidate as two role tickets, within the caller's single storage transaction. */
+  split(triggerId: string, input: SplitAcceptance): Decision {
+    const trigger = this.repo.triggers.get(triggerId)
+    if (!trigger) throw new UserError('unknownTrigger')
+    const ref = trigger.threads[0]!
+    const earlier = this.accepted(threadKey(ref)).get(triggerId)
+    if (earlier) return earlier
+    this.leftToWorkers(trigger)
+    const held = this.holding(triggerId)
+    const thread = held ?? this.thread(ref)
+    const evaluation = held?.evaluating ?? this.directEval(thread, trigger, 'accept')
+    const policy = this.policy()
+    if (policy.version !== evaluation.policyVersion) {
+      const reason: Reason = { code: 'policyChanged' }
+      return held ? this.reassess(held, reason) : this.finish(thread, evaluation, { kind: 'unavailable', reason: [reason] })
+    }
+    const gate = policy.gate(trigger, thread, this.ticketsOnThread(thread))
+    if (evaluation.strength !== 'explicit' || !trigger.human || !gate.admissible || gate.strength !== 'explicit'
+      || this.repo.triggers.disposition(triggerId)?.filtered) {
+      throw new UserError('notExplicit')
+    }
+    const at = this.now()
+    const origin = { ...evaluation, primary: triggerId }
+    const reason: Reason = { code: 'explicitRouted' }
+    const mandateFor = (scope: string): Mandate => ({ strength: 'explicit', policyVersion: evaluation.policyVersion,
+      basis: gate.basis, actor: trigger.actor, scope })
+    const roleTickets = { game: key('ticket', evaluation.id, 'game'), ops: key('ticket', evaluation.id, 'ops') }
+    const decision = this.finish(thread, evaluation, { kind: 'accept', reason: [reason], ticketId: roleTickets.game,
+      roleTickets, mandate: mandateFor(input.parts.game.title) })
+    for (const role of ['game', 'ops'] as const) {
+      const { title, name, context } = input.parts[role]
+      this.tickets.create(roleTickets[role], decision.id, mandateFor(title), origin, { kind: 'accept', title, scope: title, reason,
+        name, workspaceRole: role, roleContext: context }, at)
+    }
+    this.tickets.acknowledgeSplit(trigger, input.acknowledgement)
+    return decision
   }
   /**
    * Queue a stored Trigger for a fresh Eval on its primary Thread and emit `trigger.requeued`; returns false while an Eval holds it.
@@ -328,7 +366,8 @@ export class Evals extends EnginePart {
     const at = this.now()
     const decision: Decision = { id: key('decision', evaluation.id), evalId: evaluation.id, threadKey: thread.key, triggerIds: evaluation.triggerIds,
       policyVersion: evaluation.policyVersion, at, kind: outcome.kind, reason: outcome.reason, strength: evaluation.strength,
-      ...(outcome.ticketId ? { ticketId: outcome.ticketId } : {}), ...(outcome.mandate ? { mandate: outcome.mandate } : {}), ...(outcome.audit ? { audit: outcome.audit } : {}) }
+      ...(outcome.ticketId ? { ticketId: outcome.ticketId } : {}), ...(outcome.roleTickets ? { roleTickets: outcome.roleTickets } : {}),
+      ...(outcome.mandate ? { mandate: outcome.mandate } : {}), ...(outcome.audit ? { audit: outcome.audit } : {}) }
     this.repo.decisions.save(decision)
     for (const id of evaluation.triggerIds) {
       const disposition = this.repo.triggers.disposition(id) ?? { fanout: [], at }

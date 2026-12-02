@@ -272,7 +272,8 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      const batch = ticketId && ticket.roleContext ? [] : batchOf(host, ticket)
+      return { ...ticketDetails(ticket, threads, batch, !!ticketId), ...retry }
     }
     if (section === 'assignments' || section === 'inputs' || section === 'advances') {
       if (part !== undefined) throw new Error('Unknown context resource')

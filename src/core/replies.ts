@@ -42,8 +42,10 @@ export class Replies extends EnginePart {
    * Queue the acknowledgement an accept carries where the message that started the ticket was written, if it has a Channel
    * and a person wrote it.
    */
-  acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
+  acknowledgeAccepted(ticketId: string | undefined, trigger: Trigger, text: string): void {
+    // A split acknowledgement belongs to the whole request, not either ticket's dedicated topic.
+    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text,
+      kind: 'acknowledgement', ...(ticketId ? { ticketId } : {}) })
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }

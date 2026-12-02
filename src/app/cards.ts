@@ -97,7 +97,8 @@ export function threadCard(thread: Thread, label: string) {
 export function decisionCard(decision: Decision) {
   return { decision_id: decision.id, kind: decision.kind, reason: reasonText(decision.reason), strength: decision.strength,
     thread: decision.threadKey,
-    trigger_ids: decision.triggerIds, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), at: decision.at,
+    trigger_ids: decision.triggerIds, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}),
+    ...(decision.roleTickets ? { role_tickets: decision.roleTickets } : {}), at: decision.at,
     read: `decision/${decision.id}` }
 }
 export function decisionDetails(decision: Decision) {

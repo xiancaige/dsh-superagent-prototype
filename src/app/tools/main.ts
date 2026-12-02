@@ -21,7 +21,7 @@ const RoutingNoteSchema = z.string().trim()
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'advanceTicket'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'split' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'advanceTicket'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
@@ -54,13 +54,22 @@ const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason:
  * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
  */
+const SplitPartSchema = z.object({
+  title: z.string().describe('A short title for this role’s requested work, at most 200 characters.'),
+  worktree_name: z.string().describe(WorktreeNameSchema.description ?? 'A short worktree name.'),
+  context: z.string().describe('Only this role’s requested work, explicit constraints and relevant source or attachment pointers; at most 1200 characters. Do not invent instructions or copy the other role’s material.'),
+}).strict()
+const VerifiedSplitPart = SplitPartSchema.extend({ title: z.string().trim().min(1).max(200),
+  worktree_name: WorktreeNameSchema, context: z.string().trim().min(1).max(1200) })
 const RouteItemSchema = z.object({
-  kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
+  kind: z.enum(['accept', 'split', 'attach', 'ignore', 'stop']),
+  game: SplitPartSchema.nullish().describe('split only: gameplay, assets or project C++/Config part of the same explicit request.'),
+  ops: SplitPartSchema.nullish().describe('split only: tooling or AI part of the same explicit request.'),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
+  acknowledgement: z.string().nullish().describe(`accept and split: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   workspace_role: z.enum(['game', 'ops']).nullish().describe('accept: ops for tooling/AI files; default game.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
@@ -68,13 +77,13 @@ const RouteItemSchema = z.object({
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
-type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
+type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'game' | 'ops'>
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
-  acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
+  acknowledgement: { check: AcknowledgementSchema, reads: ['accept', 'split'], needs: ['accept', 'split'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   workspace_role: { check: z.enum(['game', 'ops']), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
@@ -94,7 +103,20 @@ function invalid(item: RouteItem): string | undefined {
   }
   return undefined
 }
-type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[]; replyId?: string }
+type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[];
+  roleTickets?: Decision['roleTickets']; replyId?: string }
+function acceptSplit(host: MainToolsHost, item: RouteItem): Routed | { refused: string } {
+  const game = VerifiedSplitPart.safeParse(item.game), ops = VerifiedSplitPart.safeParse(item.ops)
+  if (!game.success) return { refused: `game: ${game.error.issues[0]?.message}` }
+  if (!ops.success) return { refused: `ops: ${ops.error.issues[0]?.message}` }
+  if (game.data.worktree_name === ops.data.worktree_name) return { refused: 'Use distinct game and ops worktree names' }
+  const part = ({ title, worktree_name: name, context }: typeof game.data) => ({ title, name, context })
+  const decision = host.engine.split(item.trigger_id, { acknowledgement: item.acknowledgement!,
+    parts: { game: part(game.data), ops: part(ops.data) } })
+  if (!decision.roleTickets) return { refused: decision.kind === 'accept' ? `Already accepted as one ticket: ${decision.ticketId}`
+    : `Tickets were not created: ${reasonText(decision.reason)}` }
+  return { decision: 'accept', reason: reasonText(decision.reason), roleTickets: decision.roleTickets, triggerIds: decision.triggerIds }
+}
 /**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
@@ -108,12 +130,15 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   const earlier = decided.get(item.trigger_id)
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
+    case 'split': return acceptSplit(host, item)
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...workspaceRole })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+      if (decision.roleTickets) return { decision: 'accept', reason: 'Already split; both tickets unchanged',
+        roleTickets: decision.roleTickets, triggerIds: decision.triggerIds }
       if (decision.id === before) {
         return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
       }
@@ -155,7 +180,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
 function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
+    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, split a mixed explicit request atomically into game and ops tickets with role-specific context and one acknowledgement, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
@@ -170,8 +195,10 @@ function routeTool(host: MainToolsHost): Tool {
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           if (result.replyId) pendingReplies.push(result.replyId)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
+          const tickets = result.roleTickets && Object.fromEntries(Object.entries(result.roleTickets).map(([role, id]) =>
+            [role, ticketCard(host.store.tickets.get(id)!)]))
           return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
-            ...(ticket ? { ticket: ticketCard(ticket) } : {}), ...(result.replyId ? { _replyId: result.replyId } : {}) }
+            ...(ticket ? { ticket: ticketCard(ticket) } : {}), ...(tickets ? { tickets } : {}), ...(result.replyId ? { _replyId: result.replyId } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))

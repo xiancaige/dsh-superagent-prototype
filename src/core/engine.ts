@@ -10,7 +10,7 @@ import { assertAdapterForRole } from './acceptance.ts'
 import { ReviewConfigurationRequest, ReviewDecisionRequest, reviewBinding, type ReviewConfiguration, type ReviewDecisionInput } from './review.ts'
 import { isoTime, liveTicket } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketOutcome, Trigger } from './model.ts'
-import type { Candidate, DomainEvent, DomainEvents, Repositories } from './ports.ts'
+import type { Candidate, DomainEvent, DomainEvents, Repositories, SplitAcceptance } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
@@ -158,6 +158,10 @@ export class Engine {
     const decision = this.repo.atomic(() => this.evals.decide(triggerId, outcome))
     if (decision.kind === 'stop' && decision.ticketId) this.testRuns.get(decision.ticketId)?.abort()
     return decision
+  }
+  /** Accept both halves of an explicitly authorized mixed request, or record neither. */
+  split(triggerId: string, input: SplitAcceptance): Decision {
+    return this.repo.atomic(() => this.evals.split(triggerId, input))
   }
   /**
    * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
@@ -665,7 +669,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'advanceTicket'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'split' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'advanceTicket'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'configureValidation'
   | 'configureDesign' | 'approveDesign' | 'configureReview' | 'recordReview' | 'handOverEnvironment' | 'acquireEnvironment' | 'releaseEndedEnvironment' | 'configureDelivery' | 'reconcileDelivery' | 'recoverDeliveries' | 'deliveryState' | 'deliverTicket'>

@@ -210,6 +210,8 @@ export interface Decision {
   reason: Reason[]
   strength: Strength
   ticketId?: string
+  /** Both tickets from an explicit mixed request; ticketId remains the primary (game) ticket for older readers. */
+  roleTickets?: Record<WorkspaceRole, string>
   mandate?: Mandate
   /** Assessor-supplied audit data (rule assessments, direction, evidence). */
   audit?: Record<string, unknown>
@@ -362,6 +364,8 @@ export interface Ticket {
   delivery?: { error: string; at: string }
   /** The worker this ticket runs under, as the routing decision named it; omitted is `game`. */
   workspaceRole?: WorkspaceRole
+  /** Router-selected source context for this role. Original triggers remain available on demand, not injected at launch. */
+  roleContext?: string
   /** Orchestrator decisions/push-forwards made within this ticket's Mandate, recording the decision process. */
   orchestratorDecisions?: OrchestratorDecision[]
 }

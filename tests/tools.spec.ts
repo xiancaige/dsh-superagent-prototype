@@ -208,6 +208,59 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
   expect(h.runtime.store.tickets.get(ticketId)!.title).toBe('Retitle')
 })
 
+it('splits one explicit mixed request into two role-scoped launches with one original acknowledgement', async () => {
+  const original = '@bot 实现 UE C++ 录制（设计文档 doc-game-only），并验证飞书视频回传'
+  const trigger = feishu('21', original, { root_id: 'om_original_topic' })
+  h.runtime.receive(trigger); await h.runtime.idle()
+  const split = { kind: 'split', trigger_id: trigger.id, acknowledgement: '会分开实现录制和验证视频回传。',
+    game: { title: 'UE C++ 录制', worktree_name: 'game-recording', context: '实现 UE C++ 录制，依据原消息中的 doc-game-only。' },
+    ops: { title: '飞书视频回传', worktree_name: 'ops-video', context: '验证飞书视频回传；录制由 game 工单负责。' } }
+  const route = (item: unknown) => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [item] })
+  const result = await route(split)
+  const [game, ops] = ['UE C++ 录制', '飞书视频回传'].map(title => h.runtime.store.tickets.list().find(t => t.title === title)!) as [import('../src/core/model.ts').Ticket, import('../src/core/model.ts').Ticket]
+  expect(result).toMatchObject({ results: [{ decision: 'accept', tickets: {
+    game: { ticket_id: game.id }, ops: { ticket_id: ops.id },
+  } }] })
+  await h.runtime.idle()
+  for (const [ticket, part] of [[game, split.game], [ops, split.ops]] as const) {
+    expect(ticket.origin.triggerId).toBe(trigger.id)
+    const messages = h.relays(`worker-${ticket.id}`)
+    expect(messages).toContainEqual(expect.objectContaining({ ticket_id: ticket.id,
+      assignment: expect.stringContaining(part.context), trigger: expect.objectContaining({ trigger_id: trigger.id, read: `trigger/${trigger.id}` }) }))
+    expect(JSON.stringify(messages)).not.toContain(original)
+  }
+  expect(ops.workspaceRole).toBe('ops')
+  expect(game.workspaceRole ?? 'game').toBe('game')
+  expect(game.execution!.directory).not.toBe(ops.execution!.directory)
+  expect(h.relays(`worker-${ops.id}`).map(relay => relay.text).join()).not.toContain('doc-game-only')
+  const details = await h.runTool(`worker-${ops.id}`, 'orchestrator_read', { resource: `ticket/${ops.id}` })
+  expect(details).not.toHaveProperty('batch')
+  expect(await read(`trigger/${trigger.id}`)).toMatchObject({ text: original })
+  expect(await route({ ...split, game: { ...split.game, title: 'Duplicate' } })).toMatchObject({ results: [{ tickets: {
+    game: { ticket_id: game.id, title: split.game.title }, ops: { ticket_id: ops.id },
+  } }] })
+  expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  await h.runtime.idle()
+  const acks = vi.mocked(Commands.prototype.lark).mock.calls.filter(([args]) => args.some(arg => arg.includes(split.acknowledgement)))
+  expect(acks).toHaveLength(1)
+  expect(acks[0]![0]).toEqual(expect.arrayContaining(['+messages-reply', '--message-id', 'om_21', '--reply-in-thread']))
+})
+
+it('refuses both halves of a malformed or inferred split without creating a ticket', async () => {
+  const explicit = feishu('22', '@bot 更新游戏与构建工具')
+  const inferred = feishu('23', '更新游戏与构建工具', { mentions: [] })
+  h.runtime.receive(explicit); h.runtime.receive(inferred); await h.runtime.idle()
+  const game = { title: 'Game', worktree_name: 'game-work', context: 'Update the game.' }
+  const ops = { title: 'Ops', worktree_name: 'ops-work', context: 'Update the build tool.' }
+  const payload = { kind: 'split', acknowledgement: '收到。', game, ops }
+  const result = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { ...payload, trigger_id: explicit.id, ops: { ...ops, context: ' ' } },
+    { ...payload, trigger_id: inferred.id },
+  ] })
+  expect(result).toMatchObject({ results: [{ refused: expect.stringContaining('ops') }, { refused: expect.stringContaining('explicit') }] })
+  expect(h.runtime.store.tickets.list()).toEqual([])
+})
+
 it('states each routing field\'s limit in its description, which the schema leaves to the item\'s check', () => {
   type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
   const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties

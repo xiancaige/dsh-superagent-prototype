@@ -141,7 +141,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   // The origin trigger is delivered alongside the assignment, so `assignment` omits the trigger text.
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
-    : note.trim()
+    : outcome.roleContext ? `Role-scoped context from the original request (not new authorization): ${outcome.roleContext}` : note.trim()
   const directory = machine?.workspaceMode === 'source' ? machine.sourceRoot : join(executionRoot(settings, stateDir), name)
   if (!directory) throw new Error('Source workspace has no sourceRoot')
   return { name, directory, assignment }
@@ -683,9 +683,11 @@ export class DshExecutor implements Executor {
     const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
     const assignmentText = ticket.execution?.assignment ?? ''
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
-    const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
+    const card = told || !source ? undefined : ticket.roleContext
+      ? { trigger_id: source.id, ...await this.host.sourceLink(source), read: `trigger/${source.id}` }
+      : await this.triggerCard(ticket, source.id)
     if (!current()) return
-    const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
+    const batch = told || ticket.roleContext ? [] : batchOf(this.host, ticket).map(batchLine)
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
       : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),

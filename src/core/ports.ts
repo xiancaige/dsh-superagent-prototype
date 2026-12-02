@@ -42,8 +42,11 @@ export type AssessmentOutcome =
   | { kind: 'unavailable'; reason: string | Reason; audit?: Record<string, unknown> }
   /** An accept: `rules` the assessment matched, `name` the ticket's requested short name, `note` a routing note for its worker, and `workspaceRole` the worker that handles it. */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string; workspaceRole?: import('./model.ts').WorkspaceRole }
+    name?: string; note?: string; workspaceRole?: import('./model.ts').WorkspaceRole; roleContext?: string }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
+
+export type SplitAcceptance = { acknowledgement: string; parts: Record<import('./model.ts').WorkspaceRole,
+  { title: string; name: string; context: string }> }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */
 export interface Assessor {
