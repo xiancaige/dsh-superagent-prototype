@@ -520,6 +520,7 @@ export class Runtime extends Service implements SourceHost {
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, lifetime: this.lifetime,
         deliveryEnabled: process.env.DSH_SUPERAGENT_DELIVERY_SIMULATION === '1',
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+        feishuAttachmentCommands: () => setup.configured() && setup.deployment.feishu && sources.instance('feishu') ? commands : undefined,
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         notifyBlockedLock: (blocked, summary) => {
           if (!setup.configured() || !isEnvironmentLockSummary(summary)) return false

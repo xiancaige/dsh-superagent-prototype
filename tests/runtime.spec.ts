@@ -1870,6 +1870,35 @@ it('admits experience_read and experience_feedback into worker tool allowlist wh
   expect(seen.at(-1)?.allow).toEqual(['read', 'experience_read', 'experience_feedback'])
 })
 
+it('uploads a worktree image through the local worker tool to the originating Feishu topic', async () => {
+  agents.clear()
+  await restart({ executionMode: 'local' })
+  await runtime.ready
+  runtime.sources.register(feishuKind)
+  const { ticket, sessionId } = await acceptedTicket(feishu('902', '@bot 请发截图', { root_id: 'om_original_topic' }))
+  const cwd = ticket.execution!.directory
+  mkdirSync(join(cwd, '.temp'), { recursive: true })
+  writeFileSync(join(cwd, '.temp', 'screenshot.png'), 'fixture bytes')
+  const outside = join(directory, 'outside.png')
+  writeFileSync(outside, 'not a ticket artifact')
+  vi.mocked(Commands.prototype.lark).mockRestore()
+  const run = vi.mocked(Commands.prototype.run)
+  run.mockClear()
+  run.mockResolvedValue('{"ok":true,"data":{"message_id":"om_uploaded"}}')
+  const send = (args: unknown) => runTool(sessionId, 'orchestrator_send_feishu_attachment', args)
+  await expect(send({ type: 'image', path: outside, delivery_key: 'preview' })).rejects.toThrow('workspace-relative')
+  await expect(send({ type: 'image', path: '.temp/screenshot.png', delivery_key: 'preview', message_id: 'om_other' })).rejects.toThrow('Unrecognized key')
+  expect(run).not.toHaveBeenCalled()
+  const args = { type: 'image', path: '.temp/screenshot.png', delivery_key: 'preview' }
+  expect(await send(args)).toEqual({ message_id: 'om_uploaded' })
+  expect(await send(args)).toEqual({ message_id: 'om_uploaded' })
+  const upload = run.mock.calls.filter(([, argv]) => argv.includes('--image'))
+  expect(upload).toHaveLength(2)
+  expect(upload[0]).toEqual([BOT(), ['im', '+messages-reply', '--message-id', 'om_902', '--reply-in-thread',
+    '--idempotency-key', expect.stringMatching(/^[0-9a-f]{32}$/), '--image', './.temp/screenshot.png', '--as', 'bot', '--format', 'json'], cwd])
+  expect(upload[1]).toEqual(upload[0])
+})
+
 it('creates the main Session in the project root instead of a nested stateDir when projectFile or sourceRoot is configured', async () => {
   const projectRoot = mkdtempSync(join(tmpdir(), 'orchestrator-project-'))
   try {

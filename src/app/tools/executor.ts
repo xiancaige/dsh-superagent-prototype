@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { DELIVERY_LEVELS, advanceBlockedCode, liveTicket, runningAssignment as activeAssignment, type AdvanceBlockCode, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { unrespondedHumanFollowups, unansweredHumanTriggers } from '../../executor/dsh.ts'
 import { IM_WORDS } from '../../infra/text.ts'
+import type { Commands } from '../../infra/commands.ts'
+import { FeishuAttachmentSchema, sendFeishuAttachment } from '../../sources/feishu-attachment.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -22,6 +24,7 @@ export interface ExecutorToolsHost {
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
+  feishuAttachmentCommands?(): Commands | undefined
   sendReplies(): Promise<void>
   /** Sends an idempotent IM notice when a worker reports `blocked` on an environment/editor lock without `human_action`. */
   notifyBlockedLock?(ticket: Ticket, summary: string): boolean
@@ -38,6 +41,20 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   }
   const combined = (signal: AbortSignal) => host.lifetime ? AbortSignal.any([signal, host.lifetime]) : signal
   return [
+    ...(host.feishuAttachmentCommands && host.store.triggers?.get(ticket.origin.triggerId)?.source === 'feishu' ? [tool({
+      name: 'orchestrator_send_feishu_attachment',
+      description: 'Send requested or required ticket media to the original Feishu topic through its configured bot, not lark-cli in the worker shell. Use a ticket-relative path, include the cover for video, and reuse delivery_key for retries of the same attachment. Returns the Feishu message ID.',
+      schema: FeishuAttachmentSchema,
+      execute: async (args, signal) => {
+        runningAssignment()
+        const current = host.store.tickets.get(ticketId)!
+        const origin = host.store.triggers?.get(current.origin.triggerId)
+        if (!origin) throw new Error('No original human Feishu message for this ticket')
+        const commands = host.feishuAttachmentCommands?.()
+        if (!commands) throw new Error('The Feishu Source has no working bot CLI')
+        return sendFeishuAttachment(commands.withSignal(combined(signal)), current, origin, args)
+      },
+    })] : []),
     tool({
       name: 'orchestrator_run_tests',
       description: 'Run the current ticket’s trusted strict acceptance tests in a real subprocess. No worker commands or result assertions are accepted. Changing source or tests invalidates evidence.',
