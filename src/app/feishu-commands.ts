@@ -179,7 +179,7 @@ export function buildTicketsCard(all: readonly Ticket[], options: { filter?: Tic
   })
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: 'Superagent 工单管理' } }, body: { elements } }
 }
-export function buildTicketDetailCard(ticket: Ticket, request?: string): object {
+export function buildTicketDetailCard(ticket: Ticket, request?: string, topicUrl?: string): object {
   const req = request ? { request } : {}
   const report = latestReport(ticket)
   const pr = pullOf(ticket)
@@ -194,6 +194,8 @@ export function buildTicketDetailCard(ticket: Ticket, request?: string): object 
     `更新：${ticket.updatedAt}`,
   ]
   const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: lines.join('\n') }]
+  if (topicUrl) elements.push({ tag: 'button', text: { tag: 'plain_text', content: '打开话题' }, type: 'default', width: 'fill',
+    behaviors: [{ type: 'open_url', default_url: topicUrl }] })
   elements.push({ tag: 'button', text: { tag: 'plain_text', content: '返回工单列表' }, type: 'default', width: 'fill',
     behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'list', filter: 'open', page: 1, ...req } }] })
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: `工单 ${ticket.id.slice(0, 8)}` } }, body: { elements } }
@@ -240,6 +242,7 @@ export interface FeishuCommandsHost {
   /** Explicit project root; never infer a random workspace from the host registry. */
   root?: string
   sendModelCard?(target: ModelCardTarget, card: object): Promise<void>
+  topicLink?(trigger: Trigger): Promise<string | undefined>
   sourceLock?(): SourceLockStatus
   unlockSourceLock?(input: { force?: boolean; retryBlocked?: boolean }): ForceUnlockResponse
 }
@@ -307,7 +310,7 @@ export class FeishuCommands {
             card = this.ticketsCard({ filter: value.filter ?? 'open', page: value.page ?? 1 }, request)
           } else {
             if (!value.ticketId) return false
-            card = buildTicketDetailCard(this.resolveTicket(value.ticketId), request)
+            card = await this.ticketDetailCard(value.ticketId, request)
           }
           store.set(cards(request), { actor: event.operator.open_id, chatId: event.context.open_chat_id, direct: owner.direct, at: Date.now() })
           await this.host.sendModelCard({ id: event.token, chatId: event.context.open_chat_id }, card)
@@ -471,7 +474,7 @@ export class FeishuCommands {
         const cardArgs = args.slice(0, -1)
         const request = randomUUID()
         const card = rawCommand === '/ticket' && cardArgs.length === 1
-          ? buildTicketDetailCard(this.resolveTicket(cardArgs[0]!), request)
+          ? await this.ticketDetailCard(cardArgs[0]!, request)
           : this.ticketsCard(this.parseTicketsArgs(cardArgs), request)
         const chatId = String(trigger.meta.chatId)
         store.set(cards(request), { actor: trigger.actor.id, chatId, direct: trigger.meta.direct === true, at: Date.now() })
@@ -581,6 +584,14 @@ export class FeishuCommands {
       throw new Error(`前缀 ${target} 匹配到 ${matches.length} 个工单（${candidates}），请提供更长前缀`)
     }
     return matches[0]!
+  }
+  private async ticketDetailCard(target: string, request: string): Promise<object> {
+    const { store, sources, topicLink } = this.host
+    const ticket = this.resolveTicket(target)
+    const origin = topicLink && store.triggers.get(ticket.origin.triggerId)
+    const topicUrl = origin && origin.source === 'feishu' && sources.scope(origin).listened
+      ? await topicLink?.(origin) : undefined
+    return buildTicketDetailCard(ticket, request, topicUrl)
   }
   private parseTicketsArgs(args: string[]): { filter: TicketCommandFilter; page: number } {
     let filter: TicketCommandFilter = 'open', page = 1

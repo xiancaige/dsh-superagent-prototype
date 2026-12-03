@@ -33,7 +33,7 @@ import { historyMigrationStore, type HistoryMigrationRequest, type HistoryMigrat
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
-import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+import { candidateCard, repliedTo, sourceLink, sourceTopicLink, type LinkHost } from './links.ts'
 import { advanceBlockedNotices, consecutiveModelFailures, environmentLockNotices, eventNotice, followupNotice, isEnvironmentLockSummary, resultRelay, sourceSyncSkippedNotices, ticketFailedNotices, type SourceSyncSkipInfo } from './notices.ts'
 import { hasPendingMasterWork, notifyEvalTimeout, notifySlowEvals, recoverTimedOutEvals } from './eval-recovery.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
@@ -509,6 +509,7 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       const feishuCommands = new FeishuCommands({ context: ctx, store, settings: this.settings, sessions, outbox, sources,
         masterId, sendModelCard: (target, card) => sendModelCard(commands, target, card),
+        topicLink: trigger => sourceTopicLink(links, trigger),
         sourceLock: () => runtime.sourceLockStatus(),
         unlockSourceLock: input => runtime.unlockSourceLock(input),
         ...((machine.sourceRoot || (machine.environment?.projectFile ? dirname(machine.environment.projectFile) : undefined))

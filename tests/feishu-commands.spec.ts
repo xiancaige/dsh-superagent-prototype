@@ -10,6 +10,8 @@ import { SettingsSchema } from '../src/policy.ts'
 import { feishuTrigger } from '../src/sources/feishu-trigger.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { Trigger, OutboundMessage } from '../src/core/index.ts'
+import { sourceTopicLink, type LinkHost } from '../src/app/links.ts'
+import { TextCache } from '../src/app/cache.ts'
 
 const roots: string[] = []
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }) })
@@ -70,6 +72,47 @@ it('does not advertise unavailable operators in help or ticket cards and makes o
       chat_id: 'oc_chat', token: prior.action, action_value: JSON.stringify({ ...prior, action: 'stop', ticketId: 'ticket' }) }))).toBe(false)
   }
 })
+it('opens the ticket’s original Feishu topic from its detail card, not the chat showing the list', async () => {
+  const { host, trigger, replies } = fixture()
+  const origin = feishuTrigger({ message_id: 'om_source', chat_id: 'oc_source', chat_type: 'group', sender_id: 'ou_operator',
+    sender_type: 'user', content: 'Original request', create_time: '1794140000000' }, 'ou_bot', 'cli_bot')!
+  const ticket = { id: 'ticket', title: 'Example', updatedAt: '2026-12-01', assignments: [], inputs: [], threads: [], origin: { triggerId: origin.id, triggerIds: [origin.id] } }
+  host.store.tickets.list = () => [ticket as never]
+  Object.assign(host.store, { triggers: { get: (id: string) => id === origin.id ? origin : undefined } })
+  const url = 'https://applink.feishu.cn/client/thread/open?open_chat_id=oc_source&open_thread_id=omt_topic'
+  origin.url = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_source&position=42'
+  const lark = vi.fn(async () => ({ messages: [{ message_id: 'om_source', chat_id: 'oc_source', message_app_link: url }] }))
+  const linkHost = { links: new TextCache(1_000), lifetime: new AbortController().signal,
+    sources: { instance: () => undefined }, commands: { withSignal: () => ({ lark }) } } as unknown as LinkHost
+  host.topicLink = source => sourceTopicLink(linkHost, source)
+  const cards: any[] = []
+  host.sendModelCard = async (_target, card) => { cards.push(card) }
+  const commands = new FeishuCommands(host)
+  await commands.receive(trigger('/tickets card', 'om_list'))
+  const value = cards[0]!.body.elements.find((el: any) => el.behaviors?.[0]?.value?.action === 'detail').behaviors[0].value
+  const click = (token: string) => modelCardAction({ type: 'card.action.trigger', operator_id: 'ou_operator',
+    chat_id: 'oc_chat', token, action_value: JSON.stringify(value) })
+  expect(await commands.cardAction(click('detail'))).toBe(true)
+  const elements = cards[1]!.body.elements
+  expect(elements[1]).toMatchObject({ tag: 'button', text: { content: '打开话题' } })
+  expect(elements[1].behaviors).toEqual([{ type: 'open_url', default_url: url }])
+  expect(elements[2].text.content).toBe('返回工单列表')
+  expect(replies).toHaveLength(0)
+
+  await commands.receive(trigger('/ticket ticket card', 'om_detail'))
+  expect(cards[2]!.body.elements[1]).toEqual(elements[1])
+  ticket.origin.triggerId = 'unavailable'
+  expect(await commands.cardAction(click('detail-without-origin'))).toBe(true)
+  expect(cards[3]!.body.elements[1].text.content).toBe('返回工单列表')
+  expect(lark).toHaveBeenCalledExactlyOnceWith(['im', '+messages-mget', '--message-ids', 'om_source', '--no-reactions'])
+
+  ticket.origin.triggerId = origin.id
+  linkHost.links.set('oc_source:om_source', origin.url)
+  lark.mockResolvedValueOnce({ messages: [{ message_id: 'om_source', chat_id: 'oc_source', message_app_link: origin.url }] })
+  expect(await commands.cardAction(click('detail-with-chat-only'))).toBe(true)
+  expect(cards[4]!.body.elements[1].text.content).toBe('返回工单列表')
+})
+
 it('uses the legacy callback shape and preserves owner checks before model selection', async () => {
   const { host, trigger, selectModel, save } = fixture()
   const command = new FeishuCommands(host)

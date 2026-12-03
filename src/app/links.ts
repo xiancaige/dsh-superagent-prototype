@@ -9,6 +9,24 @@ import { relatedTickets, ticketCard, triggerCard } from './cards.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 
+/** Only Feishu/Lark's topic AppLink, never a generic chat link or a user-supplied URL. */
+function isTopicLink(value: string | undefined, chatId: string): boolean {
+  if (!value) return false
+  const url = URL.parse(value)
+  if (!url || !['https://applink.feishu.cn', 'https://applink.larksuite.com'].includes(url.origin)
+    || url.username || url.password || url.pathname !== '/client/thread/open') return false
+  const chat = url.searchParams.get('open_chat_id') ?? url.searchParams.get('openchatid')
+  const topic = url.searchParams.get('open_thread_id') ?? url.searchParams.get('openthreadid')
+  return chat === chatId && /^omt_[\w-]+$/.test(topic ?? '')
+}
+
+/** Requery when history retained only a chat-position link; the API can return a topic link for the same message. */
+export async function sourceTopicLink(host: LinkHost, trigger: Trigger): Promise<string | undefined> {
+  const ref = feishuRef(trigger)
+  if (!ref) return
+  return (await sourceLink(host, trigger, undefined, url => isTopicLink(url, ref.chatId))).source_url
+}
+
 export interface LinkHost {
   readonly store: Pick<Store, 'settings' | 'triggers' | 'threads' | 'tickets'>
   readonly links: TextCache
@@ -18,13 +36,14 @@ export interface LinkHost {
 }
 
 /** Resolves and caches a trigger's external message URL, falling back to a readable resource path when lookup fails. */
-export async function sourceLink(host: LinkHost, trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }> {
-  if (trigger.url) return { source_url: trigger.url }
+export async function sourceLink(host: LinkHost, trigger: Trigger, signal?: AbortSignal,
+  accept: (url: string) => boolean = () => true): Promise<{ source_url?: string; source_url_read?: string }> {
+  if (trigger.url && accept(trigger.url)) return { source_url: trigger.url }
   const ref = feishuRef(trigger)
   if (!ref) return {}
   const cacheKey = `${ref.chatId}:${ref.messageId}`
   const cached = host.links.get(cacheKey)
-  if (cached) return { source_url: cached }
+  if (cached && accept(cached)) return { source_url: cached }
   let url: string
   try {
     const timeout = AbortSignal.timeout(feishuSettings(host.sources).linkTimeoutMs)
@@ -36,7 +55,7 @@ export async function sourceLink(host: LinkHost, trigger: Trigger, signal?: Abor
     return { source_url_read: `feishu/${trigger.id}/message` }
   }
   host.links.set(cacheKey, url)
-  return { source_url: url }
+  return accept(url) ? { source_url: url } : {}
 }
 
 export function repliedTo({ store, sources }: { store: Pick<Store, 'triggers'>; sources: Pick<SourceRegistry, 'repliesTo'> },
