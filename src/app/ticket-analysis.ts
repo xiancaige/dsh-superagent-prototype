@@ -97,8 +97,52 @@ export interface TicketAnalysisResult {
   jobId?: string
   status?: string
 }
+export interface EvolvePromotionCandidate {
+  experienceId: string
+  contentHash: string
+  governanceEventId?: string | null
+  title: string
+  domain?: string
+  firstStep?: string
+  conditions?: string[]
+  factsCount?: number
+  fileRef?: string
+  reads: number
+  distinctReads: number
+  observeDays: number
+  firstReadAt?: string
+  lastReadAt?: string
+  reason?: string
+}
+export interface EvolvePromotionDecisionInput {
+  experienceId: string
+  contentHash: string
+  action: 'promote' | 'defer' | 'delete'
+  actorId: string
+}
+export interface EvolvePromotionDecisionResult {
+  ok: boolean
+  alreadyHandled?: boolean
+  decision?: 'promoted' | 'deferred' | 'deleted'
+  reasonCode?: string
+  message?: string
+  title?: string
+  experienceId?: string
+  eventId?: string
+  deferDays?: number
+  deferUntil?: number
+}
+export interface EvolvePromotionCardSendResult {
+  ok: boolean
+  sent: number
+  skipped: number
+  failed: number
+  errors: string[]
+  reason?: string
+}
 export interface EvolutionAnalyzer {
   analyzeTicket(input: TicketAnalysisInput): Promise<TicketAnalysisResult>
+  handlePromotionDecision?(input: EvolvePromotionDecisionInput): EvolvePromotionDecisionResult | Promise<EvolvePromotionDecisionResult>
 }
 declare module '@deepseek-ai/cordis' { interface Context { evolveReflect: EvolutionAnalyzer } }
 

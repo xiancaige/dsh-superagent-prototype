@@ -105,6 +105,9 @@ export class Runtime extends Service implements SourceHost {
   diagnoseTicketAnalysisSource(input: { ticketId: string; sessionId: string }) {
     return diagnoseTicketAnalysisSource(this.store, input)
   }
+  sendEvolvePromotionCards(input: { day: string; candidates: readonly import('./ticket-analysis.ts').EvolvePromotionCandidate[]; recipients?: readonly string[] }) {
+    return this.feishuCommands.sendEvolvePromotionCards(input)
+  }
   /** Read-only workspace and project-root verification for live superagent worker experience reuse. */
   resolveWorkerExperienceContext(input: { sessionId: string; cwd?: string }):
     | { ok: true; ticketId: string; projectRoot: string; workspaceRoot: string; workspaceRole?: string }
@@ -168,6 +171,7 @@ export class Runtime extends Service implements SourceHost {
   readonly outbox: Outbox
   readonly engine: Engine
   readonly passes: Passes
+  private readonly feishuCommands: FeishuCommands
   readonly progressSync: FeishuProgressSync
   readonly lockMonitor: LockOwnerMonitor
   readonly ready: Promise<void>
@@ -507,7 +511,7 @@ export class Runtime extends Service implements SourceHost {
       }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
-      const feishuCommands = new FeishuCommands({ context: ctx, store, settings: this.settings, sessions, outbox, sources,
+      const feishuCommands = this.feishuCommands = new FeishuCommands({ context: ctx, store, settings: this.settings, sessions, outbox, sources,
         masterId, sendModelCard: (target, card) => sendModelCard(commands, target, card),
         topicLink: trigger => sourceTopicLink(links, trigger),
         sourceLock: () => runtime.sourceLockStatus(),

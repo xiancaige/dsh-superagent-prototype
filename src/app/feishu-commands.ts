@@ -21,9 +21,12 @@ import type { Sessions } from './sessions.ts'
 import type { Outbox } from './outbox.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { ModelCardTarget } from '../sources/feishu-model-card.ts'
+import type { EvolvePromotionCandidate, EvolvePromotionCardSendResult, EvolvePromotionDecisionInput, EvolvePromotionDecisionResult } from './ticket-analysis.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 
 const MODEL_CARD_MAX = 20
+const EVOLVE_PROMOTION_CARD_MAX = 10
+const EVOLVE_PROMOTION_CARD_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const TICKET_PAGE_SIZE = 5
 const TICKET_CARD_PAGE_SIZE = 6
 const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended', 'all'] as const
@@ -70,7 +73,7 @@ const MODEL_CARD_TITLES: Record<ModelSwitchTarget, string> = {
 const formatRoleModel = (model?: RoleModel | null): string => model ? `${model.provider}/${model.model}` : '默认'
 
 /** Who a model or management card was sent to: only that person's click counts. A menu click names no chat, so `chatId` may be learned from the click. */
-interface CardOwner { actor: string; chatId?: string; direct: boolean; at: number }
+interface CardOwner { actor: string; chatId?: string; direct: boolean; at: number; ttlMs?: number }
 const cards = family<CardOwner>('feishu-model-card:')
 const callbackSchema = z.object({ token: z.string().min(1), operator: z.object({ open_id: z.string().min(1) }),
   context: z.object({ open_chat_id: z.string(), open_message_id: z.string().optional() }),
@@ -83,6 +86,10 @@ const callbackSchema = z.object({ token: z.string().min(1), operator: z.object({
       ticketId: z.string().min(1).optional(),
       filter: z.enum(TICKET_FILTERS).optional(),
       page: z.number().int().min(1).optional() }).strict(),
+    z.object({ cmd: z.literal('evolve-promote'), request: z.string(),
+      action: z.enum(['promote', 'defer', 'delete']),
+      experienceId: z.string().min(1),
+      contentHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   ]) }) })
 export function buildModelCard(
   catalog: Awaited<ReturnType<FeishuCommandsHost['context']['sessionController']['modelCatalog']>>,
@@ -200,6 +207,61 @@ export function buildTicketDetailCard(ticket: Ticket, request?: string, topicUrl
     behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'list', filter: 'open', page: 1, ...req } }] })
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: `工单 ${ticket.id.slice(0, 8)}` } }, body: { elements } }
 }
+export function buildEvolvePromotionCard(candidate: EvolvePromotionCandidate, request: string, day: string): object {
+  const lines = [
+    `**${candidate.title}**`,
+    `ID：\`${candidate.experienceId}\`（版本 \`${candidate.contentHash.slice(0, 8)}\`）${candidate.domain ? ` | 领域：${candidate.domain}` : ''}`,
+    `筛选依据：${candidate.reason || `独立读取 ${candidate.distinctReads} 次，观察 ${candidate.observeDays} 天无同类错误复发`}`,
+    ...candidate.firstStep ? [`建议首步：${singleLine(candidate.firstStep, 180)}`] : [],
+    ...candidate.conditions?.length ? [`适用条件：${singleLine(candidate.conditions.join('；'), 180)}`] : [],
+    ...candidate.fileRef ? [`知识页：\`${candidate.fileRef}\``] : [],
+    `批次日期：${day} · 未选择将于明日回归重发；暂缓 7 天后再提醒`,
+  ]
+  const button = (label: string, type: 'primary' | 'default' | 'danger', action: 'promote' | 'defer' | 'delete') => ({
+    tag: 'column',
+    width: 'weighted',
+    weight: 1,
+    elements: [{
+      tag: 'button',
+      text: { tag: 'plain_text', content: label },
+      type,
+      width: 'fill',
+      behaviors: [{
+        type: 'callback',
+        value: {
+          cmd: 'evolve-promote',
+          request,
+          action,
+          experienceId: candidate.experienceId,
+          contentHash: candidate.contentHash,
+        },
+      }],
+    }],
+  })
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: singleLine(`进化晋升候选：${candidate.title}`, 60) },
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: lines.join('\n') },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: '8px',
+          columns: [
+            button('晋级', 'primary', 'promote'),
+            button('暂缓', 'default', 'defer'),
+            button('删除', 'danger', 'delete'),
+          ],
+        },
+      ],
+    },
+  }
+}
 
 const receipts = family<{ text: string }>('feishu-command:')
 /** Maximum age for a natural-language status/progress query to hit the fast-path; older backfilled messages must not be re-answered. */
@@ -242,6 +304,7 @@ export interface FeishuCommandsHost {
   /** Explicit project root; never infer a random workspace from the host registry. */
   root?: string
   sendModelCard?(target: ModelCardTarget, card: object): Promise<void>
+  handleEvolvePromotionDecision?(input: EvolvePromotionDecisionInput): EvolvePromotionDecisionResult | Promise<EvolvePromotionDecisionResult>
   topicLink?(trigger: Trigger): Promise<string | undefined>
   sourceLock?(): SourceLockStatus
   unlockSourceLock?(input: { force?: boolean; retryBlocked?: boolean }): ForceUnlockResponse
@@ -269,7 +332,7 @@ export class FeishuCommands {
       const event = parsed.data, value = event.action.value, { store, sources } = this.host
       const owner = store.get(cards(value.request))
       const actor = { source: 'feishu', id: event.operator.open_id }
-      if (!owner || Date.now() - owner.at > 24 * 60 * 60 * 1000) return false
+      if (!owner || Date.now() - owner.at > (owner.ttlMs ?? 24 * 60 * 60 * 1000)) return false
       // Only the person the card was sent to may use it, in the chat it was sent to, and only while still allowed and listened to.
       if (event.operator.open_id !== owner.actor || owner.chatId && event.context.open_chat_id !== owner.chatId
         || !allowedSender(store.settings(), actor) || !sources.scope({ source: 'feishu', meta: { chatId: event.context.open_chat_id, direct: owner.direct } }).listened) return false
@@ -281,6 +344,31 @@ export class FeishuCommands {
       if (store.get(receipt)) return true
       const chatAddress = { chatId: event.context.open_chat_id, delivery: 'chat', ...owner.direct ? { direct: 'true' } : {} }
       const chatChannel = { source: 'feishu', thread: `feishu:${event.context.open_chat_id}`, address: chatAddress }
+      if (value.cmd === 'evolve-promote') {
+        let text: string
+        try {
+          const handler = this.host.handleEvolvePromotionDecision
+            ?? this.host.context.get('evolveReflect')?.handlePromotionDecision
+          if (!handler) {
+            text = '进化插件审批服务暂不可用，请稍后重试。'
+          } else {
+            const result = await handler({
+              experienceId: value.experienceId,
+              contentHash: value.contentHash,
+              action: value.action,
+              actorId: event.operator.open_id,
+            })
+            text = imSummary(result?.message || (result?.ok ? '已处理进化晋升审批。' : `审批未完成：${result?.reasonCode ?? '未知原因'}。`))
+          }
+        } catch (error) {
+          text = imSummary(`进化晋升审批失败：${error instanceof Error ? error.message.slice(0, 120) : '执行失败'}。`)
+        }
+        store.atomic(() => {
+          store.set(receipt, { text })
+          this.host.outbox.send({ id: key('feishu-evolve-promote', event.token), kind: 'reply', text, channel: chatChannel })
+        })
+        return true
+      }
       if (value.cmd === 'model-scope' && this.host.sendModelCard) {
         try {
           const request = randomUUID()
@@ -405,6 +493,50 @@ export class FeishuCommands {
         }))
       store.set(receipt, { text: 'card sent' })
       return true
+    })
+    this.chain = run.catch(() => {})
+    return run
+  }
+  /** Sends daily evolution promotion approval cards (one card per candidate) to allowlisted Feishu operators, deduplicated per day. */
+  sendEvolvePromotionCards(input: { day: string; candidates: readonly EvolvePromotionCandidate[]; recipients?: readonly string[] }): Promise<EvolvePromotionCardSendResult> {
+    const run = this.chain.then(async (): Promise<EvolvePromotionCardSendResult> => {
+      if (!this.host.sendModelCard) return { ok: false, sent: 0, skipped: 0, failed: 0, errors: [], reason: 'card-sender-unavailable' }
+      const { store, sources } = this.host
+      if (!sources.scope({ source: 'feishu', meta: { direct: true } }).listened) {
+        return { ok: false, sent: 0, skipped: 0, failed: 0, errors: [], reason: 'feishu-direct-not-listened' }
+      }
+      const settings = store.settings()
+      const allowedIds = (settings.policy.sources.feishu?.allowed ?? [])
+        .map(entry => entry.id)
+        .filter(id => /^ou_[A-Za-z0-9]+$/.test(id))
+      const recipients = input.recipients?.length
+        ? input.recipients.filter(id => /^ou_[A-Za-z0-9]+$/.test(id) && allowedSender(settings, { source: 'feishu', id }))
+        : allowedIds
+      const uniqueRecipients = [...new Set(recipients)]
+      if (!uniqueRecipients.length) {
+        return { ok: false, sent: 0, skipped: 0, failed: 0, errors: [], reason: 'no-feishu-recipients' }
+      }
+      let sent = 0, skipped = 0, failed = 0
+      const errors: string[] = []
+      const batch = input.candidates.slice(0, EVOLVE_PROMOTION_CARD_MAX)
+      for (const recipient of uniqueRecipients) {
+        for (const candidate of batch) {
+          const dedupKey = `evolve-promote:${input.day}:${recipient}:${candidate.experienceId}:${candidate.contentHash}`
+          const receipt = receipts(key('evolve-promote-card', dedupKey))
+          if (store.get(receipt)) { skipped++; continue }
+          const request = randomUUID()
+          store.set(cards(request), { actor: recipient, direct: true, at: Date.now(), ttlMs: EVOLVE_PROMOTION_CARD_TTL_MS })
+          try {
+            await this.host.sendModelCard({ id: dedupKey, userId: recipient }, buildEvolvePromotionCard(candidate, request, input.day))
+            store.set(receipt, { text: 'card sent' })
+            sent++
+          } catch (error) {
+            failed++
+            errors.push(`${candidate.experienceId}: ${error instanceof Error ? error.message.slice(0, 120) : 'send-failed'}`)
+          }
+        }
+      }
+      return { ok: failed === 0, sent, skipped, failed, errors }
     })
     this.chain = run.catch(() => {})
     return run

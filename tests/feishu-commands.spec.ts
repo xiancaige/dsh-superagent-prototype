@@ -395,3 +395,73 @@ it('renders main + worker current models on the interactive card and supports sc
   expect(save).toHaveBeenCalledWith('eval', expect.objectContaining({ model: { provider: 'provider', model: 'model' } }), 0, 'tool')
   expect(selectModel.mock.calls.map(call => call[0].sessionId)).toEqual(['master'])
 })
+it('sends daily evolution promotion cards with promote/defer/delete buttons, resends next day, and routes operator clicks', async () => {
+  const { host, replies } = fixture()
+  const sentCards: { target: { id: string; userId?: string; chatId?: string }; card: any }[] = []
+  const decisions: any[] = []
+  host.sendModelCard = async (target, card) => { sentCards.push({ target, card }) }
+  host.handleEvolvePromotionDecision = async input => {
+    decisions.push(input)
+    return { ok: true, decision: input.action === 'promote' ? 'promoted' : input.action === 'defer' ? 'deferred' : 'deleted', message: `已执行 ${input.action}：${input.experienceId}` }
+  }
+  const commands = new FeishuCommands(host)
+  const hash = 'a'.repeat(64)
+  const candidate = {
+    experienceId: 'exp_demo_1',
+    contentHash: hash,
+    title: '强制选技测试不能代表肉鸽全流程',
+    domain: 'game-test',
+    firstStep: '先运行自然选技路径',
+    conditions: ['肉鸽自动化测试'],
+    fileRef: 'knowledge/experiences/exp_demo_1.md',
+    reads: 5,
+    distinctReads: 5,
+    observeDays: 9,
+  }
+
+  // Day 1 send
+  const r1 = await commands.sendEvolvePromotionCards({ day: '2026-12-04', candidates: [candidate] })
+  expect(r1).toEqual({ ok: true, sent: 1, skipped: 0, failed: 0, errors: [] })
+  expect(sentCards).toHaveLength(1)
+  expect(sentCards[0]!.target.userId).toBe('ou_operator')
+  const cols = sentCards[0]!.card.body.elements[1].columns
+  expect(cols.map((c: any) => c.elements[0].text.content)).toEqual(['晋级', '暂缓', '删除'])
+  expect(cols.map((c: any) => c.elements[0].behaviors[0].value.action)).toEqual(['promote', 'defer', 'delete'])
+
+  // Same-day rerun is deduplicated
+  const r1Dup = await commands.sendEvolvePromotionCards({ day: '2026-12-04', candidates: [candidate] })
+  expect(r1Dup).toEqual({ ok: true, sent: 0, skipped: 1, failed: 0, errors: [] })
+
+  // Next-day send resends when unselected
+  const r2 = await commands.sendEvolvePromotionCards({ day: '2026-12-05', candidates: [candidate] })
+  expect(r2).toEqual({ ok: true, sent: 1, skipped: 0, failed: 0, errors: [] })
+  expect(sentCards).toHaveLength(2)
+
+  // Another person clicking the card is rejected
+  const promoteValue = cols[0].elements[0].behaviors[0].value
+  const strangerClick = modelCardAction({
+    type: 'card.action.trigger',
+    operator_id: 'ou_stranger',
+    chat_id: 'oc_dm',
+    token: 'tok_stranger',
+    action_value: JSON.stringify(promoteValue),
+  })
+  expect(await commands.cardAction(strangerClick)).toBe(false)
+  expect(decisions).toHaveLength(0)
+
+  // The allowlisted owner clicking "晋级" routes to handleEvolvePromotionDecision and replies
+  const ownerClick = modelCardAction({
+    type: 'card.action.trigger',
+    operator_id: 'ou_operator',
+    chat_id: 'oc_dm',
+    token: 'tok_promote_1',
+    action_value: JSON.stringify(promoteValue),
+  })
+  expect(await commands.cardAction(ownerClick)).toBe(true)
+  expect(decisions).toEqual([{ experienceId: 'exp_demo_1', contentHash: hash, action: 'promote', actorId: 'ou_operator' }])
+  expect(replies.at(-1)?.text).toContain('已执行 promote：exp_demo_1')
+
+  // Replayed callback token is deduplicated
+  expect(await commands.cardAction(ownerClick)).toBe(true)
+  expect(decisions).toHaveLength(1)
+})
