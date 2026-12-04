@@ -211,7 +211,7 @@ export function buildEvolvePromotionCard(candidate: EvolvePromotionCandidate, re
   const lines = [
     `**${candidate.title}**`,
     `ID：\`${candidate.experienceId}\`（版本 \`${candidate.contentHash.slice(0, 8)}\`）${candidate.domain ? ` | 领域：${candidate.domain}` : ''}`,
-    `筛选依据：${candidate.reason || `独立读取 ${candidate.distinctReads} 次，观察 ${candidate.observeDays} 天无同类错误复发`}`,
+    `筛选依据：${candidate.reason || `独立读取 ${candidate.distinctReads} 次，观察 ${candidate.observeDays} 天${candidate.verifiedRetests !== undefined ? `，可查证重测通过 ${candidate.verifiedRetests} 次` : ''}无同类错误复发`}`,
     ...candidate.firstStep ? [`建议首步：${singleLine(candidate.firstStep, 180)}`] : [],
     ...candidate.conditions?.length ? [`适用条件：${singleLine(candidate.conditions.join('；'), 180)}`] : [],
     ...candidate.fileRef ? [`知识页：\`${candidate.fileRef}\``] : [],

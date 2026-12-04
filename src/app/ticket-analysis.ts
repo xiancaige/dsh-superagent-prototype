@@ -110,6 +110,7 @@ export interface EvolvePromotionCandidate {
   reads: number
   distinctReads: number
   observeDays: number
+  verifiedRetests?: number
   firstReadAt?: string
   lastReadAt?: string
   reason?: string
