@@ -102,6 +102,28 @@ it('retries a failed effect after a delay that doubles up to its maximum, and re
   expect(effects.pending('notice')).toBe(false)
 })
 
+it('reports an executing attempt as running, but not its durable row during retry backoff', async () => {
+  const entered = deferred<void>(), release = deferred<void>()
+  effects.handle('finalize', async () => {
+    entered.resolve()
+    await release.promise
+    throw new Error('source sync failed')
+  })
+  effects.enqueue('finalize', 'ticket', { ticketId: 'ticket', endedAt: new Date(clock).toISOString(), command: 'finalize' })
+  try {
+    await entered.promise
+    expect(effects.isRunning('finalize')).toBe(true)
+    expect(effects.isRunning('ticketAnalysis')).toBe(false)
+    release.resolve()
+    await effects.idle()
+    expect(effects.pending('finalize', 'ticket')).toBe(true)
+    expect(effects.isRunning('finalize')).toBe(false)
+  } finally {
+    release.resolve()
+    await effects.drain()
+  }
+})
+
 it('starts nothing once drained, keeps what waits and what shutdown cut short, and runs it after the next start', async () => {
   const hold = deferred()
   effects.handle('relay', async () => { await hold.promise; throw new Error('aborted') })
