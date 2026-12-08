@@ -325,11 +325,6 @@ export interface SourceSyncSkipInfo {
   readonly lockFile?: string
 }
 function formatSourceSyncSkipReason(info: SourceSyncSkipInfo, chinese: boolean): string {
-  if (info.reason === 'locked') {
-    const lockName = info.lockFile ? info.lockFile.replace(/^.*[\\/]/, '') : ''
-    if (chinese) return lockName ? `存在锁 ${lockName}（下次未上锁回收时会自动同步）` : '存在环境/编译锁（下次未上锁回收时会自动同步）'
-    return lockName ? `lock ${lockName} is held (will auto-sync next unlocked finalize)` : 'an environment/compile lock is held (will auto-sync next unlocked finalize)'
-  }
   const cleaned = info.reason.replace(/\s+/g, ' ').trim()
   if (/uncommitted change/i.test(cleaned)) {
     return chinese ? '源工程存在未提交改动，已保留现状未覆盖' : 'source checkout has uncommitted changes (preserved untouched)'
@@ -344,11 +339,13 @@ function formatSourceSyncSkipReason(info: SourceSyncSkipInfo, chinese: boolean):
 }
 /**
  * Builds idempotent IM notices when a completed ticket's worktree was reclaimed but post-reclaim
- * source checkout sync was safely skipped (e.g. `tp-environment.lock` / `TPCompileRestart.lock` held,
- * or source checkout is dirty/diverged).
+ * source checkout sync was safely skipped due to a non-lock condition (e.g. dirty/diverged source).
+ * Active editor/compile locks (`reason === 'locked'`) are read-only checks during finalization and
+ * stay silent — only active lock acquisition failures notify IM.
  */
 export function sourceSyncSkippedNotices(ticket: Ticket, request: string, info: SourceSyncSkipInfo,
   options: { endedAt?: string } = {}): OutboundMessage[] {
+  if (info.reason === 'locked') return []
   const chinese = chineseRequest(request, ticket.title)
   const shortTitle = imSummary(ticket.title || ticket.id.slice(0, 8), 18, '…')
   const detail = formatSourceSyncSkipReason(info, chinese)

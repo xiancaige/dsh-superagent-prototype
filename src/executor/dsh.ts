@@ -381,7 +381,14 @@ export class DshExecutor implements Executor {
           process.platform === 'win32' ? ['pwsh', '-NoProfile', '-NonInteractive', '-Command', command] : ['sh', '-c', command],
           dirname(directory), AbortSignal.any([host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]), env)
         const skipped = parseSourceSyncSkipped(stdout)
-        if (skipped) host.notifySourceSyncSkipped?.(current!, skipped, endedAt)
+        if (skipped) {
+          if (skipped.reason === 'locked') {
+            host.context.logger.info('Skipped post-reclaim source sync for ticket %s due to active lock (%s); staying silent',
+              ticketId, skipped.lockFile ?? 'unknown')
+          } else {
+            host.notifySourceSyncSkipped?.(current!, skipped, endedAt)
+          }
+        }
         // Keep this in the durable effect: failed registry writes retry after an idempotent finalizer.
         await unregisterMissingWorkspace(host.context.workspaceRegistry, host.store.tickets, current!,
           host.analysisProjectRoot?.() ?? host.machine.sourceRoot)

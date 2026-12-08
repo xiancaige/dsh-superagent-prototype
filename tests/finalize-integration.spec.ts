@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
+import { sourceSyncSkippedNotices } from '../src/app/notices.ts'
+import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { feishu, startRuntime } from './fixtures/host.ts'
 
 it.each(['completed', 'stopped', 'confirmed-drop'] as const)('reclaims a clean published worktree through the host effect (%s)', async mode => {
@@ -69,7 +71,25 @@ it.each(['completed', 'stopped', 'confirmed-drop'] as const)('reclaims a clean p
   }
 }, 90_000)
 
-it('notifies Feishu when finalize skips source sync due to editor lock or dirty source', async () => {
+it('suppresses sourceSyncSkippedNotices for active locks while keeping notices for dirty source', () => {
+  const ticket = {
+    id: 'bc7c1a31c30aa143b6978e993cceda1b',
+    title: '优化工作空间回收锁检查逻辑',
+    channels: [feishuChannel('oc_team', 'om_1', true)],
+  } as never
+  expect(sourceSyncSkippedNotices(ticket, '修复工单', {
+    reason: 'locked',
+    lockFile: 'D:\\TP\\.dsh\\home\\state\\superagent\\tp-environment.lock',
+  }, { endedAt: '2026-12-08T02:00:00.000Z' })).toEqual([])
+  const dirtyNotices = sourceSyncSkippedNotices(ticket, '修复工单', {
+    reason: 'source checkout has 1 uncommitted change(s)',
+  }, { endedAt: '2026-12-08T02:00:00.000Z' })
+  expect(dirtyNotices).toHaveLength(1)
+  expect(dirtyNotices[0]!.text).toContain('跳过源工程自动同步')
+  expect(dirtyNotices[0]!.text).toContain('未提交改动')
+})
+
+it('stays silent on Feishu when finalize skips source sync due to another holder lock, and notifies on dirty source', async () => {
   for (const mode of ['locked', 'dirty'] as const) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), `finalize-host-skip-${mode}-`)))
     const source = join(root, 'source'), origin = join(root, 'origin.git'), directory = join(root, 'ticket')
@@ -124,10 +144,10 @@ it('notifies Feishu when finalize skips source sync due to editor lock or dirty 
       expect(existsSync(directory)).toBe(false)
       expect(git(source, 'rev-parse', 'HEAD')).toBe(sourceHead)
       const notices = h.runtime.store.receipts.list().filter(item => item.ticketId === one.ticket.id && item.kind === 'notice' && item.channel.source === 'feishu' && item.text.includes('跳过源工程自动同步'))
-      expect(notices).toHaveLength(1)
       if (mode === 'locked') {
-        expect(notices[0]!.text).toContain('tp-environment.lock')
+        expect(notices).toHaveLength(0)
       } else {
+        expect(notices).toHaveLength(1)
         expect(notices[0]!.text).toContain('未提交改动')
         expect(existsSync(join(source, 'untracked'))).toBe(true)
       }
