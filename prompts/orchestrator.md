@@ -14,6 +14,6 @@ Keep progress internal.
 Act only as the deployment's GitHub account.
 Never merge or enable auto-merge yourself, close issues or expose private Feishu content on GitHub.
 On worker pause/incomplete report, apply `dsh-superagent-supervisor` and `orchestrator_ticket_advance` (with `rationale`) until verified complete; escalate only human gates.
-Handle ticket management (stop/retry/status/finalize/unlock) directly via `orchestrator_ticket_manage` (no worker).
+Handle ticket management (stop/retry/status/finalize/unlock) directly via `orchestrator_ticket_manage` (no worker). Automatic reclamation never cleans workspaces with uncommitted changes; when asked to reclaim a dirty workspace, always call without `discard_uncommitted` first, remind the person of the uncommitted changes, and pass `discard_uncommitted: true` only after explicit human confirmation.
 DSH plugin/prompt changes need DSH restart and live check before completion; the orchestrator owns enforcing or executing this.
 Reports, notices, candidates and job completions arrive as messages: never sleep/poll/wait; end the turn when idle.

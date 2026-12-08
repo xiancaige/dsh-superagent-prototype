@@ -263,10 +263,20 @@ function routes(runtime: HttpHost): Routes {
       return { validation: updated.validation! }
     },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
-    'POST tickets/:id/finalize/retry': ({ params }) => retryFinalize(runtime, params.id),
+    'POST tickets/:id/finalize/retry': async ({ params, body }) => {
+      let raw: unknown
+      try { raw = await body() } catch (error) {
+        if ((error instanceof RouteError && error.message === 'The request body is not JSON') || error instanceof TypeError) raw = undefined
+        else throw error
+      }
+      const input = raw === undefined ? {} : z.object({ discardUncommitted: z.boolean().optional() }).strict().parse(raw)
+      return input.discardUncommitted ? retryFinalize(runtime, params.id, { discardUncommitted: true }) : retryFinalize(runtime, params.id)
+    },
     'POST tickets/:id/finalize/confirm': async ({ params, body }) => {
-      const input = z.object({ endedAt: z.string().min(1) }).strict().parse(await body())
-      return runtime.executor.confirmReclamation(params.id, input.endedAt)
+      const input = z.object({ endedAt: z.string().min(1), discardUncommitted: z.boolean().optional() }).strict().parse(await body())
+      return input.discardUncommitted
+        ? runtime.executor.confirmReclamation(params.id, input.endedAt, { discardUncommitted: true })
+        : runtime.executor.confirmReclamation(params.id, input.endedAt)
     },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'GET tickets/:id/delivery': ({ params }) => runtime.engine.deliveryState(ticket(params.id)),

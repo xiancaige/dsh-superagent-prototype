@@ -10,7 +10,7 @@ import type { Store } from './store.ts'
 
 export interface EffectPayloads {
   /** Host cleanup after confirmed completion, human stop, or human-confirmed stop/drop; guarded again against a resumed ticket. */
-  finalize: { ticketId: string; endedAt: string; command: string; confirmed?: true }
+  finalize: { ticketId: string; endedAt: string; command: string; confirmed?: true; discardUncommitted?: true }
   /** Direct evolution analysis after a committed ticket end; the key is the ticket ID. */
   ticketAnalysis: import('./ticket-analysis.ts').TicketAnalysisInput
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */

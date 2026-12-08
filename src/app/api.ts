@@ -56,9 +56,9 @@ export interface Api {
   'GET tickets/:id/validation': { response: { validation: import('../core/validation.ts').StrictValidation | null; acceptance: import('../core/acceptance.ts').AcceptanceProfile } }
   'POST tickets/:id/retry': { response: { retried: true } }
   /** Refresh an existing completed-ticket cleanup with the current host-configured command. */
-  'POST tickets/:id/finalize/retry': { response: { retried: true } }
-  /** Queue host workspace reclamation for an explicitly human-confirmed stopped or dropped ticket ending. */
-  'POST tickets/:id/finalize/confirm': { body: { endedAt: string }; response: { queued: true } }
+  'POST tickets/:id/finalize/retry': { body?: { discardUncommitted?: boolean }; response: { retried: true } }
+  /** Queue host workspace reclamation for an explicitly human-confirmed ended ticket; dirty worktrees require explicit discardUncommitted. */
+  'POST tickets/:id/finalize/confirm': { body: { endedAt: string; discardUncommitted?: boolean }; response: { queued: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'GET tickets/:id/delivery': { response: import('../core/delivery.ts').DeliveryState }
   'PUT tickets/:id/delivery': { body: { level: import('../core/delivery.ts').DeliveryLevel; granted: boolean }; response: import('../core/delivery.ts').DeliveryState }

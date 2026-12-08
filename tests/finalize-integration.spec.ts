@@ -158,3 +158,59 @@ it('stays silent on Feishu when finalize skips source sync due to another holder
     }
   }
 }, 90_000)
+
+it('refuses automatic reclamation on a dirty worktree and requires explicit discardUncommitted confirmation to reclaim', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'finalize-host-dirty-')))
+  const source = join(root, 'source'), origin = join(root, 'origin.git'), directory = join(root, 'ticket')
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim()
+  const h = await startRuntime()
+  try {
+    mkdirSync(source); git(source, 'init', '-b', 'main'); git(source, 'init', '--bare', origin)
+    writeFileSync(join(source, 'seed'), 'seed'); git(source, 'add', 'seed'); git(source, 'commit', '-m', 'seed')
+    git(source, 'remote', 'add', 'origin', origin); git(source, 'push', 'origin', 'main')
+    git(source, 'worktree', 'add', '-b', 'agent/dirty', directory, 'main')
+    writeFileSync(join(directory, 'wip.txt'), 'uncommitted work')
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, finalize: 'test-real-finalizer' } })
+    const one = await h.acceptedTicket(feishu('e2e-finalize-dirty', '@bot 修复工单'))
+    const ticket = h.runtime.store.tickets.get(one.ticket.id)!
+    ticket.execution!.directory = directory
+    h.runtime.store.tickets.save(ticket)
+    const original = h.subprocess.spawn.getMockImplementation()!
+    let finalizerCalls = 0
+    h.subprocess.spawn.mockImplementation(spec => {
+      const fake = original(spec)
+      if (!spec.argv.includes('test-real-finalizer')) return fake
+      finalizerCalls++
+      const done = new Promise<{ exitCode: number; signal: null }>(resolveDone => {
+        execFile(process.execPath, [resolve(import.meta.dirname, '../../finalize-ticket-worktree.mjs'), source, directory],
+          { cwd: root, env: { ...process.env, ...((spec as { env?: Record<string, string> }).env ?? {}) } },
+          error => resolveDone({ exitCode: error ? 1 : 0, signal: null }))
+      })
+      return { ...fake, done }
+    })
+    // 1. Human stops the ticket -> automatic finalize is enqueued, but MUST refuse dirty worktree without spawning finalizer.
+    h.runtime.engine.stopTicket(one.ticket.id)
+    const agent = h.agents.get(one.sessionId)!
+    agent.status = 'idle'
+    h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    await h.runtime.idle()
+    expect(finalizerCalls).toBe(0)
+    expect(existsSync(join(directory, 'wip.txt'))).toBe(true)
+    const end = h.runtime.store.tickets.get(one.ticket.id)!.ended!
+    // 2. Manual confirm without discardUncommitted MUST refuse and report uncommitted changes.
+    expect(() => h.runtime.executor.confirmReclamation(one.ticket.id, end.at))
+      .toThrow(/uncommitted changes.*wip\.txt/i)
+    expect(existsSync(join(directory, 'wip.txt'))).toBe(true)
+    // 3. Explicit confirmation with discardUncommitted=true reclaims the dirty worktree.
+    expect(h.runtime.executor.confirmReclamation(one.ticket.id, end.at, { discardUncommitted: true })).toEqual({ queued: true })
+    await h.runtime.idle()
+    expect(finalizerCalls).toBe(1)
+    expect(h.runtime.effects.pending('finalize', one.ticket.id)).toBe(false)
+    expect(existsSync(directory)).toBe(false)
+  } finally {
+    await h.stop()
+    if (dirname(root) !== realpathSync(tmpdir()) || !root.includes('finalize-host-dirty-')) throw new Error('unexpected test root')
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 90_000)

@@ -8,6 +8,7 @@ import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
+import { dirtyWorkspaceMessage, inspectWorktreeDirty } from '../publication.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
@@ -40,7 +41,9 @@ export interface MainToolsHost {
   /** Evaluates current environment & source locks and lock-holding ticket liveness. */
   lockMonitor?(): Promise<LockMonitorReport>
   /** Retries a pending workspace finalization effect for an ended ticket. */
-  retryFinalize?(ticketId: string): { retried: true }
+  retryFinalize?(ticketId: string, options?: { discardUncommitted?: boolean }): { retried: true }
+  /** Queues workspace reclamation for an explicitly human-confirmed ended ticket. */
+  confirmFinalize?(ticketId: string, endedAt: string, options?: { discardUncommitted?: boolean }): { queued: true }
   /** Sends an idempotent IM notice when `orchestrator_ticket_advance` is refused by a safety gate. */
   notifyAdvanceBlocked?(ticket: Ticket, code: AdvanceBlockCode): boolean
 }
@@ -247,15 +250,16 @@ function routeTool(host: MainToolsHost): Tool {
   })
 }
 const ManageOperationSchema = z.object({
-  action: z.enum(['stop', 'retry', 'request_status', 'retry_finalize', 'release_environment']),
+  action: z.enum(['stop', 'retry', 'request_status', 'retry_finalize', 'confirm_finalize', 'release_environment']),
   ticket_id: z.string().trim().min(4).describe('Full ticket ID or unique prefix (at least 4 hex characters).'),
   reason: z.string().trim().max(500).optional().describe('With stop: brief reason for stopping the ticket.'),
+  discard_uncommitted: z.boolean().optional().describe('With confirm_finalize or retry_finalize: ONLY set true after reminding the human of the exact uncommitted changes and receiving their explicit confirmation to discard and reclaim.'),
 }).strict()
 
 function manageTicketsTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_ticket_manage',
-    description: 'Directly execute operator ticket management operations without spawning a worker: stop/force-end one or more tickets (including prefix IDs), retry stalled tickets, request status from idle workers, retry pending workspace finalization, or release an ended ticket\'s orphaned environment lock. Runs each operation in order so one refusal does not block the rest. When triggered by an explicit human message, pass trigger_id and optional reply (<= 100 words) to settle that trigger and reply directly to the person.',
+    description: 'Directly execute operator ticket management operations without spawning a worker: stop/force-end one or more tickets (including prefix IDs), retry stalled tickets, request status from idle workers, retry or confirm workspace finalization, or release an ended ticket\'s orphaned environment lock. For confirm_finalize / retry_finalize on a workspace with uncommitted changes, never pass discard_uncommitted=true on the first request: the tool will refuse with requires_confirmation=true and the dirty file list so you can remind the person and wait for explicit confirmation. When triggered by an explicit human message, pass trigger_id and optional reply (<= 100 words) to settle that trigger and reply directly to the person.',
     schema: z.object({
       operations: z.array(ManageOperationSchema).min(1).max(20).describe('Ticket management operations to execute in order.'),
       trigger_id: z.string().trim().min(1).optional().describe('Explicit human trigger_id that requested these management operations; required when settling a candidate or sending reply.'),
@@ -281,9 +285,41 @@ function manageTicketsTool(host: MainToolsHost): Tool {
               reason: asked ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent', ticket: ticketCard(ticket) })
           } else if (op.action === 'retry_finalize') {
             if (!host.retryFinalize) throw new Error('Workspace finalization retry is unavailable')
-            host.retryFinalize(ticketId)
             const ticket = host.store.tickets.get(ticketId)!
-            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: true, reason: 'Queued workspace finalization retry', ticket: ticketCard(ticket) })
+            const dirty = inspectWorktreeDirty(ticket.execution?.directory)
+            if (dirty.dirty && !op.discard_uncommitted) {
+              results.push({
+                action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: false,
+                requires_confirmation: true, dirty,
+                refused: `Workspace has uncommitted changes (${dirtyWorkspaceMessage(dirty)}). Remind the person and wait for explicit confirmation before calling again with discard_uncommitted=true.`,
+                ticket: ticketCard(ticket),
+              })
+              continue
+            }
+            host.retryFinalize(ticketId, op.discard_uncommitted ? { discardUncommitted: true } : undefined)
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: true,
+              ...(op.discard_uncommitted && dirty.dirty ? { discarded_uncommitted: true } : {}),
+              reason: op.discard_uncommitted && dirty.dirty ? 'Queued workspace finalization retry (discarding uncommitted changes per explicit confirmation)' : 'Queued workspace finalization retry',
+              ticket: ticketCard(host.store.tickets.get(ticketId)!) })
+          } else if (op.action === 'confirm_finalize') {
+            if (!host.confirmFinalize) throw new Error('Workspace finalization confirmation is unavailable')
+            const ticket = host.store.tickets.get(ticketId)!
+            if (!ticket.ended) throw new Error('Only an ended ticket workspace can be reclaimed')
+            const dirty = inspectWorktreeDirty(ticket.execution?.directory)
+            if (dirty.dirty && !op.discard_uncommitted) {
+              results.push({
+                action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: false,
+                requires_confirmation: true, dirty,
+                refused: `Workspace has uncommitted changes (${dirtyWorkspaceMessage(dirty)}). Remind the person and wait for explicit confirmation before calling again with discard_uncommitted=true.`,
+                ticket: ticketCard(ticket),
+              })
+              continue
+            }
+            host.confirmFinalize(ticketId, ticket.ended.at, op.discard_uncommitted ? { discardUncommitted: true } : undefined)
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: true,
+              ...(op.discard_uncommitted && dirty.dirty ? { discarded_uncommitted: true } : {}),
+              reason: op.discard_uncommitted && dirty.dirty ? 'Queued workspace reclamation (discarding uncommitted changes per explicit confirmation)' : 'Queued workspace reclamation',
+              ticket: ticketCard(host.store.tickets.get(ticketId)!) })
           } else {
             const released = await host.engine.releaseEndedEnvironment(ticketId)
             const ticket = host.store.tickets.get(ticketId)!

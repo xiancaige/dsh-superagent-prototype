@@ -14,6 +14,7 @@ import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { canFinalizeTicket } from '../app/finalize-retry.ts'
+import { dirtyWorkspaceMessage, inspectWorktreeDirty } from '../app/publication.ts'
 import { captureWorkflow } from '../app/workflow-validation.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
@@ -361,7 +362,7 @@ export class DshExecutor implements Executor {
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
-    host.effects.handle('finalize', async ({ ticketId, endedAt, command, confirmed }) => {
+    host.effects.handle('finalize', async ({ ticketId, endedAt, command, confirmed, discardUncommitted }) => {
       const ticket = host.store.tickets.get(ticketId)
       if (!canFinalizeTicket(ticket, endedAt, confirmed)) return
       await this.stopped(ticketId)
@@ -372,7 +373,15 @@ export class DshExecutor implements Executor {
       if (!canFinalizeTicket(current, endedAt, confirmed)) return
       const directory = current!.execution?.directory
       if (!directory) throw new Error('No ticket workspace to finalize')
+      if (!discardUncommitted) {
+        const dirty = inspectWorktreeDirty(directory)
+        if (dirty.dirty) {
+          throw new Error(`Automatic workspace reclamation refused: worktree has ${dirtyWorkspaceMessage(dirty)}`)
+        }
+      }
       const env = Object.fromEntries(host.environment(current!).map(variable => [variable.key, variable.value]))
+      if (discardUncommitted) env.DSH_SUPERAGENT_FINALIZE_DISCARD_UNCOMMITTED = '1'
+      else delete env.DSH_SUPERAGENT_FINALIZE_DISCARD_UNCOMMITTED
       // No await between validating the terminal state and acquiring the lifecycle lease.
       // Tickets.wake retains human inputs while leased; launch/delivery also wait on the durable effect.
       this.finalizing.add(ticketId)
@@ -395,15 +404,15 @@ export class DshExecutor implements Executor {
       } finally { this.finalizing.delete(ticketId) }
     }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 3_600_000] })
   }
-  /** Enqueues host workspace reclamation for an explicitly human-confirmed stopped or dropped ticket ending. */
-  confirmReclamation(ticketId: string, endedAt: string): { queued: true } {
+  /** Enqueues host workspace reclamation for an explicitly human-confirmed ended ticket; dirty worktrees require explicit discardUncommitted after reminding the person. */
+  confirmReclamation(ticketId: string, endedAt: string, options?: { discardUncommitted?: boolean }): { queued: true } {
     return this.host.store.atomic(() => {
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket) throw new UserError('unknownTicket')
       if (this.host.machine.workspaceMode === 'source') {
         const error = new UserError('notRetryable'); error.message = 'Workspace finalization is disabled in source workspace mode'; throw error
       }
-      if (!ticket.ended || (ticket.ended.outcome !== 'stopped' && ticket.ended.outcome !== 'dropped') || ticket.ended.at !== endedAt) {
+      if (!ticket.ended || (ticket.ended.outcome !== 'stopped' && ticket.ended.outcome !== 'dropped' && ticket.ended.outcome !== 'completed') || ticket.ended.at !== endedAt) {
         const error = new UserError('notRetryable'); error.message = 'The specified stopped or dropped ticket ending is no longer current'; throw error
       }
       if (!ticket.execution?.directory.trim()) {
@@ -416,7 +425,17 @@ export class DshExecutor implements Executor {
       if (this.workspaceBusy(ticketId)) {
         const error = new UserError('notRetryable'); error.message = 'Workspace finalization is currently running'; throw error
       }
-      this.host.effects.enqueue('finalize', ticketId, { ticketId, endedAt, command, confirmed: true })
+      const dirty = inspectWorktreeDirty(ticket.execution.directory)
+      if (dirty.dirty && !options?.discardUncommitted) {
+        const error = new UserError('notRetryable')
+        error.message = `Workspace has uncommitted changes (${dirtyWorkspaceMessage(dirty)}). Remind the person and obtain explicit confirmation before reclaiming with discardUncommitted=true.`
+        throw error
+      }
+      const discard = dirty.dirty && !!options?.discardUncommitted
+      this.host.effects.enqueue('finalize', ticketId, {
+        ticketId, endedAt, command, confirmed: true,
+        ...(discard ? { discardUncommitted: true as const } : {}),
+      })
       return { queued: true }
     })
   }

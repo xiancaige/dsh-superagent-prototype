@@ -43,6 +43,53 @@ function unpublishedIn(directory: string, label: string, git: GitRun): string | 
   return undefined
 }
 
+export interface WorktreeDirtyReport {
+  readonly dirty: boolean
+  readonly count: number
+  readonly samples: readonly string[]
+  readonly error?: string
+}
+
+/**
+ * Inspects a ticket worktree (and its initialized recursive submodules) for uncommitted changes.
+ * Non-existent or non-git directories are reported clean so tests without git repos keep working;
+ * git inspection errors on an existing git worktree fail closed (`dirty: true`).
+ */
+export function inspectWorktreeDirty(directory: string | undefined, git: GitRun = run): WorktreeDirtyReport {
+  if (!directory || !existsSync(directory)) return { dirty: false, count: 0, samples: [] }
+  try {
+    if (git(directory, ['rev-parse', '--is-inside-work-tree']).trim() !== 'true') return { dirty: false, count: 0, samples: [] }
+  } catch { return { dirty: false, count: 0, samples: [] } }
+  try {
+    const entries: string[] = []
+    for (const line of git(directory, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']).split(/\r?\n/).filter(Boolean)) {
+      entries.push(line.trim())
+    }
+    const subLines = git(directory, ['submodule', 'status', '--recursive']).split(/\r?\n/).filter(Boolean)
+    for (const line of subLines) {
+      if (line[0] === '-') continue
+      const rel = line.slice(1).trim().split(/\s+/)[1]
+      if (!rel) continue
+      const moduleDir = path.join(directory, rel)
+      const label = rel.replaceAll('\\', '/')
+      for (const subLine of git(moduleDir, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']).split(/\r?\n/).filter(Boolean)) {
+        entries.push(`${label}: ${subLine.trim()}`)
+      }
+    }
+    return { dirty: entries.length > 0, count: entries.length, samples: entries.slice(0, 8) }
+  } catch (error) {
+    const message = error instanceof Error ? error.message.trim().split(/\r?\n/)[0] : String(error)
+    return { dirty: true, count: 1, samples: [], error: message || 'git status failed' }
+  }
+}
+
+/** Human-readable summary of uncommitted changes detected by `inspectWorktreeDirty`. */
+export function dirtyWorkspaceMessage(report: WorktreeDirtyReport): string {
+  if (report.error) return `could not verify cleanliness (${report.error})`
+  const sample = report.samples.length ? ` (${report.samples.slice(0, 5).join(', ')}${report.count > 5 ? ', ...' : ''})` : ''
+  return `${report.count} uncommitted change(s)${sample}`
+}
+
 /**
  * The reason a ticket's work is not published, or undefined when it is. A ticket without a directory, or one that is no git
  * work tree, has nothing to publish. A git failure is itself a reason: an unreadable tree is not proof of publication.

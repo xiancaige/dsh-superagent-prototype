@@ -596,3 +596,54 @@ it('refuses orchestrator_ticket_manage when reply lacks trigger_id or trigger is
   })).rejects.toThrow(UserError)
   expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
 })
+
+it('requires explicit confirmation via orchestrator_ticket_manage before reclaiming a dirty worktree', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const repo = mkdtempSync(join(tmpdir(), 'tools-dirty-reclaim-'))
+  try {
+    mkdirSync(repo, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' })
+    git('init', '-b', 'main')
+    writeFileSync(join(repo, 'seed.txt'), 'seed'); git('add', 'seed.txt'); git('commit', '-m', 'seed')
+    writeFileSync(join(repo, 'unsaved.txt'), 'wip')
+
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, finalize: 'echo finalize-ticket' } })
+    const one = await h.acceptedTicket(feishu('30', '@bot 脏工作空间测试'))
+    const saved = h.runtime.store.tickets.get(one.ticket.id)!
+    saved.execution!.directory = repo
+    h.runtime.store.tickets.save(saved)
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'dropped', summary: '放弃' })
+
+    // First request without discard_uncommitted -> refuses with requires_confirmation=true and dirty details.
+    const first = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+      operations: [{ action: 'confirm_finalize', ticket_id: one.ticket.id.slice(0, 8) }],
+    }) as { results: Record<string, unknown>[] }
+    expect(first.results[0]).toMatchObject({
+      action: 'confirm_finalize',
+      ticket_id: one.ticket.id,
+      ok: false,
+      requires_confirmation: true,
+      dirty: { dirty: true, count: 1, samples: ['?? unsaved.txt'] },
+    })
+    expect(h.runtime.effects.pending('finalize', one.ticket.id)).toBe(false)
+
+    // Second request after human confirmation with discard_uncommitted=true -> queues finalize with discardUncommitted=true.
+    const second = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+      operations: [{ action: 'confirm_finalize', ticket_id: one.ticket.id.slice(0, 8), discard_uncommitted: true }],
+    }) as { results: Record<string, unknown>[] }
+    expect(second.results[0]).toMatchObject({
+      action: 'confirm_finalize',
+      ticket_id: one.ticket.id,
+      ok: true,
+      discarded_uncommitted: true,
+    })
+    const row = h.runtime.store.db.prepare("SELECT value FROM effect WHERE kind = 'finalize' AND key = ?").get(one.ticket.id) as { value?: string } | undefined
+    expect(JSON.parse(row!.value!)).toMatchObject({ ticketId: one.ticket.id, confirmed: true, discardUncommitted: true })
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})

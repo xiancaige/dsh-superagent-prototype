@@ -1,5 +1,6 @@
 /** Recovery refreshes only durable cleanup payloads; ticket evidence and finalizer safety remain untouched. */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -178,4 +179,22 @@ it('exposes POST finalize/confirm with same-origin guard and validates endedAt',
   expect(await call(JSON.stringify({}))).toMatchObject({ status: 400 })
   expect(await call(JSON.stringify({ endedAt }))).toEqual({ status: 200, body: { queued: true } })
   expect(confirmReclamation).toHaveBeenCalledWith(id, endedAt)
+  expect(await call(JSON.stringify({ endedAt, discardUncommitted: true }))).toEqual({ status: 200, body: { queued: true } })
+  expect(confirmReclamation).toHaveBeenCalledWith(id, endedAt, { discardUncommitted: true })
+})
+
+it('refuses retryFinalize on a dirty worktree until explicit discardUncommitted is passed', () => {
+  const repo = join(directory, 'dirty-worktree')
+  mkdirSync(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' })
+  git('init', '-b', 'main')
+  writeFileSync(join(repo, 'seed.txt'), 'seed'); git('add', 'seed.txt'); git('commit', '-m', 'seed')
+  writeFileSync(join(repo, 'wip.txt'), 'dirty')
+  const current = ticket()
+  current.execution!.directory = repo
+  store.tickets.save(current)
+  expect(() => retryFinalize({ store, effects, executor, mounted: { workspaceMode: 'isolated' } }, id))
+    .toThrow(/uncommitted changes.*wip\.txt/i)
+  expect(retryFinalize({ store, effects, executor, mounted: { workspaceMode: 'isolated' } }, id, { discardUncommitted: true })).toEqual({ retried: true })
+  expect(JSON.parse(String(row().value))).toMatchObject({ ticketId: id, endedAt, confirmed: true, discardUncommitted: true })
 })

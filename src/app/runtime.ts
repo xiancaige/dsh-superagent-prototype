@@ -540,7 +540,8 @@ export class Runtime extends Service implements SourceHost {
         sourceLock: () => runtime.sourceLockStatus(),
         unlockSourceLock: input => runtime.unlockSourceLock(input),
         lockMonitor: () => runtime.lockMonitorStatus(),
-        retryFinalize: ticketId => retryFinalize(runtime, ticketId),
+        retryFinalize: (ticketId, options) => retryFinalize(runtime, ticketId, options),
+        confirmFinalize: (ticketId, endedAt, options) => executor.confirmReclamation(ticketId, endedAt, options),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
     } catch (error) {
