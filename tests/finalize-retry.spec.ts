@@ -68,11 +68,21 @@ it('refuses recovery in source workspace mode even when cleanup is pending', () 
 })
 it('refuses an open ticket', () => {
   const current = ticket(); delete current.ended; store.tickets.save(current)
-  refused('Only a completed ticket can retry workspace finalization')
+  refused('Only a completed or human-confirmed stopped/dropped ticket can retry workspace finalization')
 })
-it.each<TicketOutcome>(['merged', 'closed', 'dropped', 'stopped'])('refuses outcome %s', outcome => {
+it.each<TicketOutcome>(['merged', 'closed', 'dropped'])('refuses outcome %s without human confirmation', outcome => {
   const current = ticket(); current.ended!.outcome = outcome; store.tickets.save(current)
-  refused('Only a completed ticket can retry workspace finalization')
+  refused('Only a completed or human-confirmed stopped/dropped ticket can retry workspace finalization')
+})
+it('refreshes a human-stopped pending finalize effect without changing ticket evidence', () => {
+  const current = ticket(); current.ended = { at: endedAt, by: 'human', outcome: 'stopped' }; store.tickets.save(current)
+  expect(retry()).toEqual({ retried: true })
+})
+it('refreshes a confirmed dropped pending finalize effect and keeps confirmed flag', () => {
+  const current = ticket(); current.ended = { at: endedAt, by: 'executor', outcome: 'dropped' }; store.tickets.save(current)
+  effects.enqueue('finalize', id, { ticketId: id, endedAt, command: 'broken-snapshotted-command ""', confirmed: true })
+  expect(retry()).toEqual({ retried: true })
+  expect(JSON.parse(String(row().value))).toEqual({ ticketId: id, endedAt, command: 'safe-finalizer current-command', confirmed: true })
 })
 it('refuses a completed ticket without a pending finalize effect', () => {
   effects.cancel('finalize', id)
@@ -119,7 +129,7 @@ it('rechecks completion after entering atomic rather than trusting a stale ticke
     const current = ticket(); delete current.ended; store.tickets.save(current)
     return work()
   }))
-  expect(retry).toThrow('Only a completed ticket can retry workspace finalization')
+  expect(retry).toThrow('Only a completed or human-confirmed stopped/dropped ticket can retry workspace finalization')
   expect(JSON.parse(String(row().value)).command).toBe('broken-snapshotted-command ""')
 })
 
@@ -146,4 +156,26 @@ it('exposes POST finalize/retry through the existing same-origin route and seria
   expect(await call(id)).toMatchObject({ status: 400, body: { code: 'notRetryable', error: 'Workspace finalization is currently running' } })
   executor.workspaceBusy.mockReturnValue(false)
   expect(await call(id)).toEqual({ status: 200, body: { retried: true } })
+})
+
+it('exposes POST finalize/confirm with same-origin guard and validates endedAt', async () => {
+  const confirmReclamation = vi.fn(() => ({ queued: true as const }))
+  let handler: (req: unknown, res: unknown) => Promise<void> = async () => {}
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: typeof handler }) => {
+    handler = route.handler; return () => {}
+  } } }
+  registerHttp(ctx as never, { store, effects, executor: { ...executor, confirmReclamation }, mounted: { workspaceMode: 'isolated' }, ready: Promise.resolve() } as unknown as HttpHost)
+  const call = async (body: string, headers: Record<string, string | undefined> = {}) => {
+    let status = 0, text = ''
+    const req = Object.assign((async function* () { yield Buffer.from(body) })(), {
+      method: 'POST', url: `/orchestrator/api/tickets/${id}/finalize/confirm`,
+      headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers },
+    })
+    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    return { status, body: JSON.parse(text) }
+  }
+  expect(await call(JSON.stringify({ endedAt }), { origin: 'http://evil' })).toMatchObject({ status: 403 })
+  expect(await call(JSON.stringify({}))).toMatchObject({ status: 400 })
+  expect(await call(JSON.stringify({ endedAt }))).toEqual({ status: 200, body: { queued: true } })
+  expect(confirmReclamation).toHaveBeenCalledWith(id, endedAt)
 })

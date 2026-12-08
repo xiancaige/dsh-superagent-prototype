@@ -493,7 +493,7 @@ export class Runtime extends Service implements SourceHost {
             const { ticketId, by, outcome, reason } = event.data
             store.delete(KV.feishu.progressSync(ticketId))
             const command = store.settings().executor.finalize.trim()
-            if (outcome === 'completed' && command && machine.workspaceMode !== 'source') {
+            if ((outcome === 'completed' || (outcome === 'stopped' && by === 'human')) && command && machine.workspaceMode !== 'source') {
               effects.enqueue('finalize', ticketId, { ticketId, endedAt: store.tickets.get(ticketId)!.ended!.at, command })
             }
             effects.enqueue('ticketAnalysis', ticketId, { ticketId, sessionId: workerSessionId(ticketId), by, outcome,

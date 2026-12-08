@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 import { feishu, startRuntime } from './fixtures/host.ts'
 
-it('completes published work, fast-forwards source, then reclaims its exact worktree through the host effect', async () => {
+it.each(['completed', 'stopped', 'confirmed-drop'] as const)('reclaims a clean published worktree through the host effect (%s)', async mode => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'finalize-host-e2e-')))
   const source = join(root, 'source'), origin = join(root, 'origin.git'), directory = join(root, 'ticket')
   const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim()
@@ -38,14 +38,26 @@ it('completes published work, fast-forwards source, then reclaims its exact work
       })
       return { ...fake, done }
     })
-    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Published' })
+    if (mode === 'stopped') {
+      h.runtime.engine.stopTicket(one.ticket.id)
+    } else {
+      await h.runTool(one.sessionId, 'orchestrator_report', mode === 'confirmed-drop'
+        ? { state: 'dropped', summary: 'No further work' } : { state: 'ready', summary: 'Published' })
+    }
     const agent = h.agents.get(one.sessionId)!
     agent.status = 'idle'
     h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
     await h.runtime.idle()
+    if (mode === 'confirmed-drop') {
+      expect(executed).toBe(false)
+      expect(existsSync(directory)).toBe(true)
+      const end = h.runtime.store.tickets.get(one.ticket.id)!.ended!
+      expect(h.runtime.executor.confirmReclamation(one.ticket.id, end.at)).toEqual({ queued: true })
+      await h.runtime.idle()
+    }
     expect(executed).toBe(true)
     expect(h.runtime.effects.pending('finalize', one.ticket.id)).toBe(false)
-    expect(h.runtime.store.tickets.get(one.ticket.id)?.ended?.outcome).toBe('completed')
+    expect(h.runtime.store.tickets.get(one.ticket.id)?.ended?.outcome).toBe(mode === 'confirmed-drop' ? 'dropped' : mode)
     expect(git(source, 'rev-parse', 'HEAD')).toBe(expected)
     expect(existsSync(join(source, 'result'))).toBe(true)
     expect(existsSync(directory)).toBe(false)

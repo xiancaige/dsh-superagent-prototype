@@ -1,15 +1,27 @@
 /** Management-only recovery of an existing completion cleanup; never resumes or rewrites the ticket. */
-import { UserError } from '../core/index.ts'
+import { UserError, type Ticket } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
-import type { Effects } from './effects.ts'
+import type { EffectPayloads, Effects } from './effects.ts'
 import type { Store } from './store.ts'
 
 export interface FinalizeRetryHost {
-  readonly store: Pick<Store, 'atomic' | 'tickets' | 'settings'>
+  readonly store: Pick<Store, 'atomic' | 'tickets' | 'settings'> & Partial<Pick<Store, 'db'>>
   readonly effects: Pick<Effects, 'pending' | 'enqueue'>
   readonly executor: Pick<DshExecutor, 'workspaceBusy'>
   readonly mounted: Pick<Machine, 'workspaceMode'>
+}
+export function canFinalizeTicket(ticket: Ticket | undefined, endedAt: string, confirmed?: boolean): boolean {
+  const ended = ticket?.ended
+  if (!ended || ended.at !== endedAt) return false
+  if (ended.outcome === 'completed') return true
+  if (ended.outcome === 'stopped') return ended.by === 'human' || !!confirmed
+  return ended.outcome === 'dropped' && !!confirmed
+}
+function pendingFinalize(store: FinalizeRetryHost['store'], id: string): EffectPayloads['finalize'] | undefined {
+  const row = store.db?.prepare("SELECT value FROM effect WHERE kind = 'finalize' AND key = ?").get(id) as { value?: unknown } | undefined
+  if (typeof row?.value !== 'string') return undefined
+  try { return JSON.parse(row.value) as EffectPayloads['finalize'] } catch { return undefined }
 }
 function refuse(message: string): never {
   const error = new UserError('notRetryable')
@@ -26,13 +38,19 @@ export function retryFinalize(runtime: FinalizeRetryHost, id: string): { retried
     const ticket = runtime.store.tickets.get(id)
     if (!ticket) throw new UserError('unknownTicket')
     if (runtime.mounted.workspaceMode === 'source') refuse('Workspace finalization is disabled in source workspace mode')
-    if (ticket.ended?.outcome !== 'completed') refuse('Only a completed ticket can retry workspace finalization')
+    const existing = pendingFinalize(runtime.store, id)
+    if (!ticket.ended || !canFinalizeTicket(ticket, ticket.ended.at, existing?.confirmed)) {
+      refuse('Only a completed or human-confirmed stopped/dropped ticket can retry workspace finalization')
+    }
     if (!runtime.effects.pending('finalize', id)) refuse('No pending workspace finalization to retry')
     if (!ticket.execution?.directory.trim()) refuse('The completed ticket has no workspace directory')
     const command = runtime.store.settings().executor.finalize.trim()
     if (!command) refuse('The current executor.finalize command is empty')
     if (runtime.executor.workspaceBusy(id)) refuse('Workspace finalization is currently running')
-    runtime.effects.enqueue('finalize', id, { ticketId: id, endedAt: ticket.ended.at, command })
+    runtime.effects.enqueue('finalize', id, {
+      ticketId: id, endedAt: ticket.ended.at, command,
+      ...(existing?.confirmed ? { confirmed: true as const } : {}),
+    })
     return { retried: true }
   })
 }

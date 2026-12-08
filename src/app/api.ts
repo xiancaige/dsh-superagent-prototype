@@ -57,6 +57,8 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   /** Refresh an existing completed-ticket cleanup with the current host-configured command. */
   'POST tickets/:id/finalize/retry': { response: { retried: true } }
+  /** Queue host workspace reclamation for an explicitly human-confirmed stopped or dropped ticket ending. */
+  'POST tickets/:id/finalize/confirm': { body: { endedAt: string }; response: { queued: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'GET tickets/:id/delivery': { response: import('../core/delivery.ts').DeliveryState }
   'PUT tickets/:id/delivery': { body: { level: import('../core/delivery.ts').DeliveryLevel; granted: boolean }; response: import('../core/delivery.ts').DeliveryState }

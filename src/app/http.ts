@@ -46,7 +46,7 @@ export interface HttpHost extends FinalizeRetryHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
-  readonly executor: Pick<DshExecutor, 'activeCount' | 'workspaceBusy'>
+  readonly executor: Pick<DshExecutor, 'activeCount' | 'workspaceBusy' | 'confirmReclamation'>
   readonly health: Record<string, Health>
   /** The workspace this plugin mounted; a saved panel choice applies only after it restarts. */
   readonly mounted: Machine
@@ -264,6 +264,10 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/finalize/retry': ({ params }) => retryFinalize(runtime, params.id),
+    'POST tickets/:id/finalize/confirm': async ({ params, body }) => {
+      const input = z.object({ endedAt: z.string().min(1) }).strict().parse(await body())
+      return runtime.executor.confirmReclamation(params.id, input.endedAt)
+    },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'GET tickets/:id/delivery': ({ params }) => runtime.engine.deliveryState(ticket(params.id)),
     'PUT tickets/:id/delivery': async ({ params, body }) => {

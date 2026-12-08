@@ -5,7 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { assertTicketDesignApproved } from '../core/design.ts'
-import { advanceBlockedCode, blockedForEnvironment, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { UserError, advanceBlockedCode, blockedForEnvironment, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AdvanceBlockCode, AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -13,6 +13,7 @@ import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
+import { canFinalizeTicket } from '../app/finalize-retry.ts'
 import { captureWorkflow } from '../app/workflow-validation.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
@@ -360,19 +361,19 @@ export class DshExecutor implements Executor {
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
-    host.effects.handle('finalize', async ({ ticketId, endedAt, command }) => {
+    host.effects.handle('finalize', async ({ ticketId, endedAt, command, confirmed }) => {
       const ticket = host.store.tickets.get(ticketId)
-      if (ticket?.ended?.outcome !== 'completed' || ticket.ended.at !== endedAt) return
+      if (!canFinalizeTicket(ticket, endedAt, confirmed)) return
       await this.stopped(ticketId)
       const agent = host.context.agents.get(workerSessionId(ticketId) as SessionId)
       if (agent && agent.status !== 'idle') throw new Later('Waiting for the completed worker to become idle')
       if (host.engine.holdsEnvironment?.(ticketId)) throw new Later('Waiting for editor/environment release')
       const current = host.store.tickets.get(ticketId)
-      if (current?.ended?.at !== endedAt || current.ended.outcome !== 'completed') return
-      const directory = ticket.execution?.directory
+      if (!canFinalizeTicket(current, endedAt, confirmed)) return
+      const directory = current!.execution?.directory
       if (!directory) throw new Error('No ticket workspace to finalize')
-      const env = Object.fromEntries(host.environment(ticket).map(variable => [variable.key, variable.value]))
-      // No await between validating the completion and acquiring the lifecycle lease.
+      const env = Object.fromEntries(host.environment(current!).map(variable => [variable.key, variable.value]))
+      // No await between validating the terminal state and acquiring the lifecycle lease.
       // Tickets.wake retains human inputs while leased; launch/delivery also wait on the durable effect.
       this.finalizing.add(ticketId)
       try {
@@ -380,12 +381,37 @@ export class DshExecutor implements Executor {
           process.platform === 'win32' ? ['pwsh', '-NoProfile', '-NonInteractive', '-Command', command] : ['sh', '-c', command],
           dirname(directory), AbortSignal.any([host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)]), env)
         const skipped = parseSourceSyncSkipped(stdout)
-        if (skipped) host.notifySourceSyncSkipped?.(ticket, skipped, endedAt)
+        if (skipped) host.notifySourceSyncSkipped?.(current!, skipped, endedAt)
         // Keep this in the durable effect: failed registry writes retry after an idempotent finalizer.
-        await unregisterMissingWorkspace(host.context.workspaceRegistry, host.store.tickets, ticket,
+        await unregisterMissingWorkspace(host.context.workspaceRegistry, host.store.tickets, current!,
           host.analysisProjectRoot?.() ?? host.machine.sourceRoot)
       } finally { this.finalizing.delete(ticketId) }
     }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 3_600_000] })
+  }
+  /** Enqueues host workspace reclamation for an explicitly human-confirmed stopped or dropped ticket ending. */
+  confirmReclamation(ticketId: string, endedAt: string): { queued: true } {
+    return this.host.store.atomic(() => {
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (!ticket) throw new UserError('unknownTicket')
+      if (this.host.machine.workspaceMode === 'source') {
+        const error = new UserError('notRetryable'); error.message = 'Workspace finalization is disabled in source workspace mode'; throw error
+      }
+      if (!ticket.ended || (ticket.ended.outcome !== 'stopped' && ticket.ended.outcome !== 'dropped') || ticket.ended.at !== endedAt) {
+        const error = new UserError('notRetryable'); error.message = 'The specified stopped or dropped ticket ending is no longer current'; throw error
+      }
+      if (!ticket.execution?.directory.trim()) {
+        const error = new UserError('notRetryable'); error.message = 'The ended ticket has no workspace directory'; throw error
+      }
+      const command = this.host.store.settings().executor.finalize.trim()
+      if (!command) {
+        const error = new UserError('notRetryable'); error.message = 'The current executor.finalize command is empty'; throw error
+      }
+      if (this.workspaceBusy(ticketId)) {
+        const error = new UserError('notRetryable'); error.message = 'Workspace finalization is currently running'; throw error
+      }
+      this.host.effects.enqueue('finalize', ticketId, { ticketId, endedAt, command, confirmed: true })
+      return { queued: true }
+    })
   }
   /** Backfill registrations left by older finalizers, without reclaiming any directory or touching live tickets. */
   async reconcileWorkspaces(): Promise<void> {

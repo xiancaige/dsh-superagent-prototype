@@ -124,11 +124,13 @@ it('holds shutdown and its workspace lease until the aborted finalizer process h
   expect(h.runtime.executor.workspaceBusy(one.ticket.id)).toBe(false)
 })
 
-it('does not finalize a dropped ticket even with an opted-in command', async () => {
+it.each(['failed', 'blocked', 'dropped'] as const)('does not finalize or accept stale confirmation for %s', async state => {
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, finalize: 'echo finalize-ticket' } })
   const one = await h.acceptedTicket(feishu('finalize-drop', '@bot 检查'))
-  await h.runTool(one.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'No work' })
+  await h.runTool(one.sessionId, 'orchestrator_report', { state, summary: 'No work' })
+  expect(() => h.runtime.executor.confirmReclamation(one.ticket.id, '2000-01-01T00:00:00.000Z'))
+    .toThrow('The specified stopped or dropped ticket ending is no longer current')
   await h.runtime.idle()
   expect(h.runtime.effects.pending('finalize', one.ticket.id)).toBe(false)
   expect(h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv.includes('echo finalize-ticket'))).toHaveLength(0)
