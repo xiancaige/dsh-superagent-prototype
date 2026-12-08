@@ -39,8 +39,36 @@ export interface MainToolsHost {
   unlockSourceLock?(input: { force?: boolean; retryBlocked?: boolean }): ForceUnlockResponse
   /** Evaluates current environment & source locks and lock-holding ticket liveness. */
   lockMonitor?(): Promise<LockMonitorReport>
+  /** Retries a pending workspace finalization effect for an ended ticket. */
+  retryFinalize?(ticketId: string): { retried: true }
   /** Sends an idempotent IM notice when `orchestrator_ticket_advance` is refused by a safety gate. */
   notifyAdvanceBlocked?(ticket: Ticket, code: AdvanceBlockCode): boolean
+}
+/** Resolves an exact ticket ID or unique hex prefix (at least 4 chars) against stored tickets. */
+function resolveTicketId(store: Pick<Store, 'tickets'>, raw: string): string {
+  const target = raw.trim()
+  if (!target) throw new UserError('unknownTicket')
+  if (store.tickets.get(target)) return target
+  const needle = target.toLowerCase()
+  if (needle.length < 4) throw new UserError('unknownTicket')
+  const matches = store.tickets.list().filter(ticket => ticket.id.toLowerCase().startsWith(needle))
+  if (matches.length === 1) return matches[0]!.id
+  if (matches.length > 1) {
+    const error = new UserError('unknownTicket')
+    error.message = `Ambiguous ticket prefix ${target}: matches ${matches.slice(0, 4).map(t => t.id.slice(0, 8)).join(', ')}`
+    throw error
+  }
+  throw new UserError('unknownTicket')
+}
+/** Verifies that a trigger is an explicit human request from an allowed sender (or omitted only when not required). */
+function verifyExplicitHumanTrigger(host: MainToolsHost, triggerId: string): void {
+  const trigger = host.store.triggers.get(triggerId)
+  if (!trigger) throw new UserError('unknownTrigger')
+  if (!trigger.human) throw new UserError('notExplicit')
+  const disposition = host.store.triggers.disposition(triggerId)
+  if (disposition?.filtered) throw new UserError('notExplicit')
+  const candidate = host.engine.candidate(triggerId)
+  if (candidate && candidate.strength !== 'explicit') throw new UserError('notExplicit')
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -145,12 +173,14 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'attach': {
-      const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
+      const ticketId = resolveTicketId(host.store, item.ticket_id!)
+      const ticket = host.quietly(() => host.engine.attach(ticketId, item.trigger_id, item.note ?? undefined))
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }
     // Through `engine.decide`, so only a person's message the gate admits with explicit strength stops a ticket.
     case 'stop': {
-      const decision = host.engine.decide(item.trigger_id, { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } })
+      const ticketId = resolveTicketId(host.store, item.ticket_id!)
+      const decision = host.engine.decide(item.trigger_id, { kind: 'stop', ticketId, reason: item.reason || { code: 'humanStop' } })
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'ignore': {
@@ -216,6 +246,82 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
+const ManageOperationSchema = z.object({
+  action: z.enum(['stop', 'retry', 'request_status', 'retry_finalize', 'release_environment']),
+  ticket_id: z.string().trim().min(4).describe('Full ticket ID or unique prefix (at least 4 hex characters).'),
+  reason: z.string().trim().max(500).optional().describe('With stop: brief reason for stopping the ticket.'),
+}).strict()
+
+function manageTicketsTool(host: MainToolsHost): Tool {
+  return tool({
+    name: 'orchestrator_ticket_manage',
+    description: 'Directly execute operator ticket management operations without spawning a worker: stop/force-end one or more tickets (including prefix IDs), retry stalled tickets, request status from idle workers, retry pending workspace finalization, or release an ended ticket\'s orphaned environment lock. Runs each operation in order so one refusal does not block the rest. When triggered by an explicit human message, pass trigger_id and optional reply (<= 100 words) to settle that trigger and reply directly to the person.',
+    schema: z.object({
+      operations: z.array(ManageOperationSchema).min(1).max(20).describe('Ticket management operations to execute in order.'),
+      trigger_id: z.string().trim().min(1).optional().describe('Explicit human trigger_id that requested these management operations; required when settling a candidate or sending reply.'),
+      reply: AcknowledgementSchema.optional().describe(`Optional concise reply (at most ${IM_WORDS} words) to post to the human trigger after executing the operations.`),
+    }).strict(),
+    execute: async ({ operations, trigger_id, reply }) => {
+      if (reply && !trigger_id) throw new Error('reply requires trigger_id')
+      if (trigger_id) verifyExplicitHumanTrigger(host, trigger_id)
+      const results: Record<string, unknown>[] = []
+      for (const op of operations) {
+        try {
+          const ticketId = resolveTicketId(host.store, op.ticket_id)
+          if (op.action === 'stop') {
+            const ticket = host.quietly(() => host.engine.stopTicket(ticketId, op.reason))
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticket.id, ok: true, reason: 'Ticket stopped', ticket: ticketCard(ticket) })
+          } else if (op.action === 'retry') {
+            const ticket = host.quietly(() => host.engine.retryTicket(ticketId))
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticket.id, ok: true, reason: 'Started a new assignment', ticket: ticketCard(ticket) })
+          } else if (op.action === 'request_status') {
+            const asked = host.quietly(() => host.engine.requestStatus(ticketId))
+            const ticket = host.store.tickets.get(ticketId)!
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: true, asked,
+              reason: asked ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent', ticket: ticketCard(ticket) })
+          } else if (op.action === 'retry_finalize') {
+            if (!host.retryFinalize) throw new Error('Workspace finalization retry is unavailable')
+            host.retryFinalize(ticketId)
+            const ticket = host.store.tickets.get(ticketId)!
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: true, reason: 'Queued workspace finalization retry', ticket: ticketCard(ticket) })
+          } else {
+            const released = await host.engine.releaseEndedEnvironment(ticketId)
+            const ticket = host.store.tickets.get(ticketId)!
+            results.push({ action: op.action, input_id: op.ticket_id, ticket_id: ticketId, ok: released.released,
+              ...(released.error ? { error: released.error } : {}),
+              reason: released.released ? 'Released ended ticket environment lock' : (released.error ?? 'Environment lock was not released'),
+              ticket: ticketCard(ticket) })
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          results.push({ action: op.action, input_id: op.ticket_id, ok: false, refused: message })
+        }
+      }
+      let settledDecision: DecisionKind | undefined
+      let replyStatus: string | undefined
+      if (trigger_id) {
+        const candidate = host.engine.candidate(trigger_id)
+        if (candidate) {
+          const summary = operations.map(op => `${op.action}:${op.ticket_id}`).join(', ').slice(0, 400)
+          const decision = host.engine.decide(trigger_id, { kind: 'ignore', reason: `Handled directly by orchestrator (${summary})` })
+          settledDecision = decision.kind
+        }
+        if (reply) {
+          const queued = host.engine.reply({ purpose: 'answer', triggerId: trigger_id, text: reply })
+          await host.sendReplies()
+          replyStatus = host.store.replyStatus(queued.id) ?? queued.status
+        }
+      }
+      host.requestPass()
+      return {
+        results,
+        ...(settledDecision ? { decision: settledDecision } : {}),
+        ...(replyStatus ? { reply_status: replyStatus } : {}),
+      }
+    },
+  })
+}
+
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings,
@@ -224,31 +330,37 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    manageTicketsTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
-      description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
+      description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends. Accepts a full ticket ID or unique prefix (at least 4 hex chars).',
       schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
+      execute: async args => {
+        const ticketId = resolveTicketId(host.store, args.ticket_id)
+        return routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(ticketId).id })
+      },
     }),
     tool({
       name: 'orchestrator_ticket_request_status',
-      description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
+      description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card. Accepts a full ticket ID or unique prefix (at least 4 hex chars).',
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => {
-        const reason = host.engine.requestStatus(args.ticket_id) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
-        return routed(host, { reason, ticketId: args.ticket_id })
+        const ticketId = resolveTicketId(host.store, args.ticket_id)
+        const reason = host.engine.requestStatus(ticketId) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
+        return routed(host, { reason, ticketId })
       },
     }),
     tool({
       name: 'orchestrator_ticket_note',
-      description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority.',
+      description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority. Accepts a full ticket ID or unique prefix (at least 4 hex chars).',
       schema: z.object({
         ticket_id: z.string(),
         text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
       }).strict(),
       execute: async args => {
-        host.engine.note(args.ticket_id, args.text)
-        return routed(host, { reason: 'Noted for the worker', ticketId: args.ticket_id })
+        const ticketId = resolveTicketId(host.store, args.ticket_id)
+        host.engine.note(ticketId, args.text)
+        return routed(host, { reason: 'Noted for the worker', ticketId })
       },
     }),
     tool({
@@ -260,8 +372,9 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         rationale: z.string().trim().min(1).max(2000).describe('Recorded decision process: what arose, options or evidence weighed, why it fits the mandate, and why human escalation is unnecessary.'),
       }).strict(),
       execute: async args => {
+        const ticketId = resolveTicketId(host.store, args.ticket_id)
         try {
-          const result = host.quietly(() => host.engine.advanceTicket(args.ticket_id, { decision: args.decision, rationale: args.rationale }))
+          const result = host.quietly(() => host.engine.advanceTicket(ticketId, { decision: args.decision, rationale: args.rationale }))
           host.requestPass()
           return {
             advanced: true,
@@ -272,7 +385,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           }
         } catch (error) {
           if (error instanceof UserError && isAdvanceBlockedCode(error.code)) {
-            const ticket = host.store.tickets.get(args.ticket_id)
+            const ticket = host.store.tickets.get(ticketId)
             if (ticket && host.notifyAdvanceBlocked?.(ticket, error.code)) host.requestPass()
           }
           throw error

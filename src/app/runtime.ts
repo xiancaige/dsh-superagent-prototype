@@ -28,6 +28,7 @@ import { Store } from './store.ts'
 import { allowlistHealth, evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
+import { retryFinalize } from './finalize-retry.ts'
 import { diagnoseTicketAnalysisSource, installTicketAnalysis, resolveTicketAnalysisSource } from './ticket-analysis.ts'
 import { historyMigrationStore, type HistoryMigrationRequest, type HistoryMigrationService } from './history-migration.ts'
 import { Prompts } from './prompts.ts'
@@ -539,6 +540,7 @@ export class Runtime extends Service implements SourceHost {
         sourceLock: () => runtime.sourceLockStatus(),
         unlockSourceLock: input => runtime.unlockSourceLock(input),
         lockMonitor: () => runtime.lockMonitorStatus(),
+        retryFinalize: ticketId => retryFinalize(runtime, ticketId),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
     } catch (error) {

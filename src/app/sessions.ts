@@ -453,6 +453,11 @@ export class Sessions {
       if ((toolName === 'orchestrator_ticket_advance' || toolName === 'orchestrator_ticket_retry'
         || toolName === 'orchestrator_ticket_request_status') && typeof args.ticket_id === 'string') {
         resolvedTickets.add(args.ticket_id)
+      } else if (toolName === 'orchestrator_ticket_manage') {
+        const results = (output as { results?: Array<{ ok?: unknown; ticket_id?: unknown }> } | undefined)?.results ?? []
+        for (const entry of results) {
+          if (entry?.ok === true && typeof entry.ticket_id === 'string') resolvedTickets.add(entry.ticket_id)
+        }
       } else if (toolName === 'orchestrator_reply') {
         const purpose = args.purpose
         const targets = typeof args.ticket_id === 'string'

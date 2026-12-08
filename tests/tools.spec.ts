@@ -542,3 +542,57 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
 })
+
+it('lets the orchestrator manage multiple tickets directly (stop by prefix, retry, settle candidate and reply) without spawning a worker', async () => {
+  const one = await h.acceptedTicket(feishu('10', '@bot 第一个任务'))
+  const two = await h.acceptedTicket(feishu('11', '@bot 第二个任务'))
+  const three = await h.acceptedTicket(feishu('12', '@bot 第三个任务'))
+  await h.runTool(three.sessionId, 'orchestrator_report', { state: 'failed', summary: '编译失败' })
+
+  const req = feishu('13', `@bot 强制结束 ${one.ticket.id.slice(0, 8)} 和 ${two.ticket.id.slice(0, 8)}，并重试 ${three.ticket.id.slice(0, 8)}`)
+  h.runtime.receive(req); await h.runtime.idle()
+
+  const managed = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+    trigger_id: req.id,
+    reply: `已强制结束 ${one.ticket.id.slice(0, 8)}、${two.ticket.id.slice(0, 8)}，并重试 ${three.ticket.id.slice(0, 8)}。`,
+    operations: [
+      { action: 'stop', ticket_id: one.ticket.id.slice(0, 8), reason: '人工要求强制结束' },
+      { action: 'stop', ticket_id: two.ticket.id.slice(0, 8), reason: '人工要求强制结束' },
+      { action: 'retry', ticket_id: three.ticket.id.slice(0, 8) },
+      { action: 'stop', ticket_id: 'deadbeef' },
+    ],
+  }) as { results: Record<string, unknown>[]; decision?: string; reply_status?: string }
+
+  expect(managed.decision).toBe('ignore')
+  expect(managed.reply_status).toBe('sent')
+  expect(managed.results).toEqual([
+    expect.objectContaining({ action: 'stop', input_id: one.ticket.id.slice(0, 8), ticket_id: one.ticket.id, ok: true, ticket: expect.objectContaining({ state: 'stopped' }) }),
+    expect.objectContaining({ action: 'stop', input_id: two.ticket.id.slice(0, 8), ticket_id: two.ticket.id, ok: true, ticket: expect.objectContaining({ state: 'stopped' }) }),
+    expect.objectContaining({ action: 'retry', input_id: three.ticket.id.slice(0, 8), ticket_id: three.ticket.id, ok: true }),
+    expect.objectContaining({ action: 'stop', input_id: 'deadbeef', ok: false, refused: 'Unknown ticket' }),
+  ])
+  expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toMatchObject({ by: 'human', outcome: 'stopped', reason: '人工要求强制结束' })
+  expect(h.runtime.store.tickets.get(two.ticket.id)!.ended).toMatchObject({ by: 'human', outcome: 'stopped', reason: '人工要求强制结束' })
+  expect(h.runtime.store.tickets.get(three.ticket.id)!.assignments).toHaveLength(2)
+  // No new worker ticket was created for the management request.
+  expect(h.runtime.store.tickets.list()).toHaveLength(3)
+  expect(h.runtime.engine.candidate(req.id)).toBeUndefined()
+  // Existing single-ticket tools also resolve unique prefixes.
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_request_status', { ticket_id: three.ticket.id.slice(0, 8) }))
+    .toMatchObject({ ticket: expect.objectContaining({ ticket_id: three.ticket.id }) })
+})
+
+it('refuses orchestrator_ticket_manage when reply lacks trigger_id or trigger is not an explicit human request', async () => {
+  const one = await h.acceptedTicket(feishu('20', '@bot 任务 A'))
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+    reply: '已停止',
+    operations: [{ action: 'stop', ticket_id: one.ticket.id }],
+  })).rejects.toThrow('reply requires trigger_id')
+  const botMsg = { ...feishu('21', 'bot says stop'), human: false }
+  h.runtime.receive(botMsg); await h.runtime.idle()
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_manage', {
+    trigger_id: botMsg.id,
+    operations: [{ action: 'stop', ticket_id: one.ticket.id }],
+  })).rejects.toThrow(UserError)
+  expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
+})
