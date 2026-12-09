@@ -3,10 +3,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { readFile, realpath } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { resolve, relative, isAbsolute } from 'node:path'
 import { key, latestReport, liveTicket, runningAssignment, threadKey, ticketStage, type Ticket,
   type TicketOutcome, type Trigger } from '../core/index.ts'
 import { allowedSender, type RoleModel } from '../policy.ts'
@@ -292,7 +290,7 @@ export function parseQuickModelCommand(raw: string): { rawArgs: string } | undef
   return QUICK_MODEL_ARGS_RE.test(rawArgs) ? { rawArgs } : undefined
 }
 const MODEL_COMMANDS = new Set(['/model', '/mode', '/models', '/switch-model', '/switchmodel'])
-const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态。控制：/status 总览；/pause|/resume 暂停恢复；/unlock [force] 解锁源工程；/sync 名单；/todo [编号]；/model [provider/model] 或 切换模型 一键切主/Worker模型。'
+const HELP = '工单：/tickets [筛选] [页] 列表；/ticket <ID> 状态。控制：/status 总览；/pause|/resume 暂停恢复；/unlock [force] 解锁源工程；/sync 名单；/model [provider/model] 或 切换模型 一键切主/Worker模型。'
 export interface FeishuCommandsHost {
   context: Context
   store: Store
@@ -301,8 +299,6 @@ export interface FeishuCommandsHost {
   outbox: Outbox
   sources: SourceRegistry
   masterId: string
-  /** Explicit project root; never infer a random workspace from the host registry. */
-  root?: string
   sendModelCard?(target: ModelCardTarget, card: object): Promise<void>
   handleEvolvePromotionDecision?(input: EvolvePromotionDecisionInput): EvolvePromotionDecisionResult | Promise<EvolvePromotionDecisionResult>
   topicLink?(trigger: Trigger): Promise<string | undefined>
@@ -545,7 +541,7 @@ export class FeishuCommands {
     if (trigger.source !== 'feishu') return false
     // Feishu puts the bot mention before the command. Do not strip arbitrary quoted text.
     const text = trigger.text.trim().replace(trigger.addressed === 'mention' ? /^@\S+\s+/ : /$^/, '')
-    const match = /^(\/?todo|\/models?|\/mode|\/switch-?model|\/tickets?|\/status|\/overview|\/stop|\/end|\/retry|\/ask|\/ping|\/note|\/pause|\/resume|\/env|\/unlock|\/sync|\/h|\/help)(?:\s+([\s\S]*))?$/i.exec(text)
+    const match = /^(\/models?|\/mode|\/switch-?model|\/tickets?|\/status|\/overview|\/stop|\/end|\/retry|\/ask|\/ping|\/note|\/pause|\/resume|\/env|\/unlock|\/sync|\/h|\/help)(?:\s+([\s\S]*))?$/i.exec(text)
     const quickModel = match ? undefined : parseQuickModelCommand(text)
     if (!match && !quickModel) {
       const fastStatus = parseFastStatusQuery(text)
@@ -636,7 +632,6 @@ export class FeishuCommands {
     return true
   }
   private async dispatch(command: string, args: string[], triggerId: string): Promise<string> {
-    if (command.replace(/^\//, '') === 'todo') return this.todo(args)
     if (command === '/h' || command === '/help') return HELP
     if (MODEL_COMMANDS.has(command)) return this.model(args, triggerId)
     if (command === '/tickets') return this.tickets(args)
@@ -832,22 +827,6 @@ export class FeishuCommands {
     const source = args[0] ?? 'feishu'
     const part = await this.host.settings.sync(source) as { allowed?: unknown[] }
     return `已同步 ${source} 授权名单，当前共 ${part.allowed?.length ?? 0} 人。`
-  }
-  private async todo(args: string[]): Promise<string> {
-    if (args.length > 1 || args[0] && !/^\d+$/.test(args[0])) return '用法：/todo 或 /todo <编号>'
-    if (!this.host.root) throw new Error('未配置项目 sourceRoot，无法读取项目 TODO')
-    const plans = await realpath(resolve(this.host.root, '.dsh', 'plugins', 'tp-planboard', 'data')) // TODO data is self-contained in the planboard plugin
-    const index = await readFile(resolve(plans, 'TODO.md'), 'utf8')
-    // The index can have blank gaps; only numbered Markdown rows are entries, not analysis records.
-    const rows = [...index.matchAll(/^\|\s*(\d+)\s*\|\s*(.*?)\s*\|[^\n]*?\[[^\]]*\]\(([^)]+)\)/gm)]
-    if (!args.length) return `TODO 列表：\n${rows.map(row => `#${row[1]} ${row[2]}`).join('\n')}\n发 /todo <编号> 看详情；完整列表见计划板。`
-    const row = rows.find(row => Number(row[1]) === Number(args[0]))
-    if (!row) return `未找到 TODO #${args[0]}`
-    // realpath also rejects symlink escapes, not just ../ traversal.
-    const file = await realpath(resolve(plans, row[3]!)), path = relative(plans, file)
-    if (isAbsolute(path) || path === '..' || path.startsWith('../') || path.startsWith('..\\')) throw new Error('TODO 详情路径越界')
-    const body = (await readFile(file, 'utf8')).replace(/<!--\s*walk-checkpoint\b[\s\S]*?-->/gi, '')
-    return `TODO #${row[1]}\n${body}`
   }
   private async parseModelArgs(args: string[]): Promise<{ provider: string; model: string; target: string }> {
     const first = args[0]!

@@ -403,7 +403,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/sources/feishu-model-card.ts` | The Feishu card and bot-menu projections of the TP `/model` command, answered within the CLI's three-second callback window |
-| `src/app/feishu-commands.ts` | The TP operator commands of the Feishu Source (`/model`, `/todo`, `/unlock`, `/help`): who may run one, and the receipt that keeps a replayed command from running twice |
+| `src/app/feishu-commands.ts` | The TP operator commands of the Feishu Source (`/model`, `/unlock`, `/help`): who may run one, and the receipt that keeps a replayed command from running twice |
 | `src/app/source-lock.ts` | Inspection, dead-PID stale-lock reaping, force-unlock, and blocked-ticket recovery for `tp-source-operation.lock` |
 | `src/app/lock-monitor.ts` | Periodic script-backed (`scripts/check-lock-owner.mjs`) liveness monitor for tickets holding `tp-environment.lock` or `tp-source-operation.lock` |
 | `src/app/ticket-analysis.ts` | The ticket-analysis effect the orchestrator calls directly when a ticket ends, so reflection never waits on a broadcast listener |

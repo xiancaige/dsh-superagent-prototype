@@ -1,7 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { expect, it, vi } from 'vitest'
 import { buildModelCard, FeishuCommands, parseQuickModelCommand, type FeishuCommandsHost } from '../src/app/feishu-commands.ts'
 import { receive } from '../src/sources/feishu-loops.ts'
 import { modelCardAction, modelMenuAction, sendModelCard as sendCard } from '../src/sources/feishu-model-card.ts'
@@ -13,8 +10,6 @@ import type { Trigger, OutboundMessage } from '../src/core/index.ts'
 import { sourceTopicLink, type LinkHost } from '../src/app/links.ts'
 import { TextCache } from '../src/app/cache.ts'
 
-const roots: string[] = []
-afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }) })
 function fixture() {
   const values = new Map(), replies: { text: string }[] = []
   let settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_operator' }] } } } })
@@ -286,24 +281,14 @@ it('rejects unavailable models and invalid targets without saving or selecting',
   expect(save).not.toHaveBeenCalled(); expect(selectModel).not.toHaveBeenCalled()
   expect(replies.every(reply => reply.text.includes('命令未完成'))).toBe(true)
 })
-it('reads TODO details across blank index gaps, strips checkpoints, rejects traversal and symlinks', async () => {
-  const { host, trigger, replies } = fixture(), root = await mkdtemp(join(tmpdir(), 'feishu-commands-'))
-  roots.push(root); host.root = root
-  await mkdir(join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'todo'), { recursive: true })
-  await writeFile(join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'TODO.md'), '| 1 | First | [one](todo/one.md) |\n\n| 2 | Second | [two](todo/two.md) |\n| 3 | Escape | [x](../secret.md) |')
-  await writeFile(join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'todo', 'two.md'), '# Second\nDetails\n<!-- walk-checkpoint hidden -->')
-  await writeFile(join(root, '.dsh', 'plugins', 'tp-planboard', 'secret.md'), 'secret') // '../secret.md' from the data dir
+it('leaves the retired local task commands to normal intake and omits them from help', async () => {
+  const { host, trigger, replies } = fixture()
   const commands = new FeishuCommands(host)
-  await commands.receive(trigger('/todo'))
-  expect(replies.at(-1)!.text).toContain('#2 Second')
-  await commands.receive(trigger('todo 2', 'om_two'))
-  expect(replies.at(-1)!.text).toContain('Details'); expect(replies.at(-1)!.text).not.toContain('hidden')
-  await commands.receive(trigger('/todo 3', 'om_three'))
-  expect(replies.at(-1)!.text).toContain('越界'); expect(replies.at(-1)!.text).not.toContain('secret')
-  await symlink(join(root, '.dsh', 'plugins', 'tp-planboard', 'secret.md'), join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'todo', 'link.md'))
-  await writeFile(join(root, '.dsh', 'plugins', 'tp-planboard', 'data', 'TODO.md'), '| 4 | Link | [link](todo/link.md) |')
-  await commands.receive(trigger('/todo 4', 'om_four'))
-  expect(replies.at(-1)!.text).toContain('越界')
+  expect(await commands.receive(trigger('/help', 'om_help'))).toBe(true)
+  expect(replies[0]!.text).not.toContain('/todo')
+  expect(await commands.receive(trigger('/todo', 'om_list'))).toBe(false)
+  expect(await commands.receive(trigger('todo 2', 'om_detail'))).toBe(false)
+  expect(replies).toHaveLength(1)
 })
 it('supports one-click provider/model, unique model shorthand, /switch-model and Chinese quick commands without LLM', async () => {
   const { host, trigger, replies, save, selectModel } = fixture()

@@ -516,9 +516,7 @@ export class Runtime extends Service implements SourceHost {
         masterId, sendModelCard: (target, card) => sendModelCard(commands, target, card),
         topicLink: trigger => sourceTopicLink(links, trigger),
         sourceLock: () => runtime.sourceLockStatus(),
-        unlockSourceLock: input => runtime.unlockSourceLock(input),
-        ...((machine.sourceRoot || (machine.environment?.projectFile ? dirname(machine.environment.projectFile) : undefined))
-          ? { root: machine.sourceRoot || dirname(machine.environment!.projectFile!) } : {}) })
+        unlockSourceLock: input => runtime.unlockSourceLock(input) })
       this.sourceDeps = { store, engine, outbox, commands, sources, cardAction: input => feishuCommands.cardAction(input), menuAction: input => feishuCommands.menuAction(input),
         command: trigger => feishuCommands.receive(trigger), get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
