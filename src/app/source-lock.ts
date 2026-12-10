@@ -194,6 +194,9 @@ export function reapStaleSourceLock(
   }
 }
 
+/** Recognize contention from the shared source-checkout mutex, not generic failed Git operations. */
+export const isSourceLockContention = (summary: string): boolean => /source checkout is busy|tp-source-operation\.lock/i.test(summary)
+
 /** Retry open tickets whose latest failure was caused by `tp-source-operation.lock` contention. */
 export function retrySourceLockBlockedTickets(
   engine: Pick<EngineForPeople, 'retryTicket'>,
@@ -203,7 +206,7 @@ export function retrySourceLockBlockedTickets(
   for (const ticket of store.tickets.open()) {
     if (!canRetry(ticket)) continue
     const summary = latestReport(ticket)?.summary ?? ''
-    if (!/source checkout is busy|tp-source-operation\.lock/i.test(summary)) continue
+    if (!isSourceLockContention(summary)) continue
     engine.retryTicket(ticket.id)
     retried.push(ticket.id)
   }

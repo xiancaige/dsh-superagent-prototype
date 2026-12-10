@@ -120,6 +120,8 @@ export interface ExclusivityDeps {
   alive?: (pid: number) => boolean
   /** This host's PID and name; the default is the current process and the machine name. */
   self?: () => { pid: number; host: string }
+  /** Called after a successful release, never on failed editor cleanup or a rejected token. */
+  onRelease?: () => void
   /** Git runner for the handover export; the default runs git in the directory. */
   git?: (directory: string, args: readonly string[]) => Promise<{ code: number; stdout: string; stderr: string }>
 }
@@ -435,6 +437,7 @@ export class EnvironmentExclusivity {
     if (!existing || existing.token !== token) throw new Error('TP environment exclusivity: the lease is not held by this token; a later holder\'s lock is never released')
     rmSync(this.file, { force: true })
     this.logRelease({ reason, at: this.now(), holder: existing.holder.label || existing.holder.id, ...ticketId ? { ticketId } : {}, ...exportPath ? { export: exportPath } : {} })
+    if (this.deps.onRelease) queueMicrotask(this.deps.onRelease)
     return true
   }
 

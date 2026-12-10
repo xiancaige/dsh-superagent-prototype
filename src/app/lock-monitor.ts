@@ -3,10 +3,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { advanceBlockedCode, canAdvanceTicket, key, latestAssignment, latestReport, liveTicket, runningAssignment, ticketStage,
+import { advanceBlockedCode, blockedForEnvironment, canAdvanceTicket, key, latestAssignment, latestReport, liveTicket, runningAssignment, ticketStage, waitsForPerson,
   type AdvanceBlockCode, type Ticket } from '../core/index.ts'
 import { runningJobs } from '../executor/background.ts'
 import { workerSessionId } from '../executor/dsh.ts'
@@ -17,7 +17,7 @@ import type { Effects } from './effects.ts'
 import { EXCLUSIVITY_FILE, type EnvironmentExclusivity, type EnvironmentLeaseRecord } from './environment-exclusive.ts'
 import type { BudgetRetryStatus } from './retry-health.ts'
 import type { Sessions } from './sessions.ts'
-import type { SourceLockStatus } from './source-lock.ts'
+import { isSourceLockContention, type SourceLockStatus } from './source-lock.ts'
 import type { Store } from './store.ts'
 
 const execFileAsync = promisify(execFile)
@@ -100,6 +100,21 @@ export interface LockMonitorReport {
   issues: LockMonitorIssue[]
 }
 
+/** Only known, inspectable locks qualify; never infer that a compile/engine lock was released. */
+export function ticketWaitLock(ticket: Ticket): LockKind | undefined {
+  const report = latestReport(ticket)
+  if (!liveTicket(ticket) || blockedForEnvironment(ticket) || !report || !waitsForPerson(ticket)) return undefined
+  if (/\bTPCompileRestart\.lock\b|共享引擎/i.test(report.summary)) return undefined
+  if (isSourceLockContention(report.summary)) return 'tp-source-operation.lock'
+  if (/\btp-environment\.lock\b|\bTP environment is held by\b/i.test(report.summary)) return 'tp-environment.lock'
+  return undefined
+}
+
+/** Unreadable or invalid inspection is not evidence that the lock is gone. */
+function missingLockFile(file: string): boolean {
+  try { statSync(file); return false } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+}
+
 export interface LockEvaluateInput {
   envRecord?: EnvironmentLeaseRecord
   envLive: boolean
@@ -118,6 +133,8 @@ export interface LockMonitorHost {
   readonly context: Context
   readonly store: Pick<Store, 'tickets'>
   readonly sessions: Pick<Sessions, 'relay'>
+  /** Reconcile durable reports against the actual lock files, independently of holder diagnostics. */
+  wakeReleasedWaiters?: () => void
   readonly health: HealthEntry
   readonly stateDir: string
   sourceRoot?: () => string | undefined
@@ -520,6 +537,16 @@ export class LockOwnerMonitor {
     return false
   }
 
+  /** Recheck immediately before steering or advancing; neither a dead PID nor an elapsed timeout is a release. */
+  isFree(lock: LockKind): boolean {
+    if (lock === 'tp-environment.lock') {
+      const broker = this.host.envBroker?.()
+      return !!broker && missingLockFile(broker.file)
+    }
+    const status = this.host.sourceLock?.()
+    return !!status?.available && !status.error && !status.locked && !!status.file && missingLockFile(status.file)
+  }
+
   private scriptArgs(): string[] {
     const args: string[] = ['--state-dir', this.host.stateDir]
     const port = this.host.webPort?.()
@@ -539,6 +566,7 @@ export class LockOwnerMonitor {
   private async runTick(nowMsOverride?: number): Promise<LockMonitorReport | undefined> {
     if (this.host.closing() || this.host.paused() || !this.host.configured()) return undefined
     const nowMs = nowMsOverride ?? this.host.now?.() ?? Date.now()
+    this.host.wakeReleasedWaiters?.()
 
     if (!this.lockPresent()) {
       this.alerted.clear()

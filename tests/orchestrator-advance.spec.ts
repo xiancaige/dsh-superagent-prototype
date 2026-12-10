@@ -392,6 +392,36 @@ describe('prompt contracts for orchestrator advance and DSH restart verification
     expect(masterAgent.steer).not.toHaveBeenCalled()
   })
 
+  it('keeps a recoverable blocker actionable after answering a progress question', async () => {
+    host = await startRuntime()
+    const { ticket, sessionId } = await host.acceptedTicket(feishu('1', '@bot run tooling verification'))
+    const followup = feishu('2', '进度', { mentions: [], root_id: 'om_1' })
+    host.runtime.receive(followup)
+    await host.runtime.idle()
+    await host.runTool(sessionId, 'orchestrator_report', {
+      state: 'blocked', summary: 'Dependency installation recovered; the targeted regression still needs running.',
+      reply_to_trigger_id: followup.id,
+    })
+    await host.runtime.idle()
+    const master = host.agents.get(host.runtime.masterId)!
+    const ctx = (master as unknown as { ctx: import('@deepseek-ai/cordis').Context }).ctx
+    const message = master.inbox.nextStep.at(-1)!
+    const signal = new AbortController().signal
+    await ctx.waterfall('agent/pre-step', { agent: master, messages: [message], turn: 1, step: 1, signal, modelSelection: {} } as never,
+      async () => ({ kind: 'enter' as const, messages: [message] }))
+    await host.runTool(host.runtime.masterId, 'orchestrator_reply', {
+      ticket_id: ticket.id, trigger_id: followup.id, purpose: 'answer', text: '依赖已恢复，下一步运行回归。',
+    })
+    await host.runTool(host.runtime.masterId, 'orchestrator_ticket_request_status', { ticket_id: ticket.id })
+    await host.runTool(host.runtime.masterId, 'orchestrator_ticket_manage', { operations: [{ action: 'request_status', ticket_id: ticket.id }] })
+    master.steer.mockClear()
+    await ctx.serial('agent/turn-stopping', { agent: master, turn: 1, signal } as never)
+    expect(master.steer).toHaveBeenCalledTimes(1)
+    expect(JSON.parse((master.steer.mock.calls[0]![0].content[0] as { text: string }).text)).toMatchObject({
+      kind: 'supervisor_nudge', ticket_ids: [ticket.id],
+    })
+  })
+
   it('refuses repeated advances with no progress (advanceStalled) and stops nudging so stalled tickets do not spin', async () => {
     host = await startRuntime()
     const { ticket, sessionId } = await host.acceptedTicket(feishu('1', '@bot 推进边界测试'))

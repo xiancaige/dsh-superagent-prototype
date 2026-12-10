@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { writeFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { environmentLockNotices, isEnvironmentLockSummary, ticketFailedNotices } from '../src/app/notices.ts'
 import { wordCount, IM_WORDS } from '../src/infra/text.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
@@ -49,7 +51,7 @@ describe('environment lock Feishu notices', () => {
     expect(wordCount(messages[0]!.text)).toBeLessThanOrEqual(IM_WORDS)
   })
 
-  it('notifies Feishu once per assignment/holder when orchestrator_acquire_editor is refused', async () => {
+  it('notifies Feishu on editor contention and wakes the main Session once on actual release', async () => {
     h = await startRuntime(undefined, {
       environmentMode: 'editor',
       environment: {
@@ -72,6 +74,68 @@ describe('environment lock Feishu notices', () => {
     expect(notices).toHaveLength(1)
     expect(notices[0]!.channel.source).toBe('feishu')
     expect(notices[0]!.text).toContain(first.ticket.id)
+
+    await h.runTool(second.sessionId, 'orchestrator_report', {
+      state: 'blocked', summary: 'TP environment is held by ticket; awaiting tp-environment.lock release.',
+      human_action: 'Coordinate with the editor holder to release the lock.',
+    })
+    const recoveries = () => h!.relays(h!.runtime.masterId).filter(item => item.kind === 'lock_released')
+    await h.runtime.lockMonitor.tick()
+    await h.runtime.idle()
+    expect(recoveries()).toEqual([])
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_advance', {
+      ticket_id: second.ticket.id, decision: 'Retry the editor step.', rationale: 'The holder might be done.',
+    })).rejects.toThrow(/environment/i)
+
+    expect(await h.runTool(first.sessionId, 'orchestrator_release_editor', {})).toEqual({ released: true })
+    await h.runtime.idle()
+    expect(recoveries()).toEqual([expect.objectContaining({
+      lock: 'tp-environment.lock', ticket: expect.objectContaining({ ticket_id: second.ticket.id }), can_advance: true,
+    })])
+    await h.runtime.lockMonitor.tick()
+    await h.runtime.idle()
+    expect(recoveries()).toHaveLength(1)
+    expect((await h.api('GET', 'environment')).body).toMatchObject({ held: false })
+    expect(h.runtime.store.tickets.get(second.ticket.id)!.attention).toBeDefined()
+
+    await h.runTool(h.runtime.masterId, 'orchestrator_ticket_advance', {
+      ticket_id: second.ticket.id, decision: 'The editor lock is free; resume only the pending editor step.',
+      rationale: 'The holder released the lock; no scope change is required.',
+    })
+    await h.runtime.idle()
+    expect(h.relays(second.sessionId)).toContainEqual(expect.objectContaining({
+      kind: 'orchestrator-decision', decision: expect.stringContaining('editor lock is free'),
+    }))
+  })
+
+  it('wakes once after a source lock disappears, even without observing its acquisition', async () => {
+    h = await startRuntime()
+    const ticket = await h.acceptedTicket(feishu('1', '@bot tooling check'))
+    const unrelated = await h.acceptedTicket(feishu('2', '@bot another tooling check'))
+    const lock = join(h.directory, 'tp-source-operation.lock')
+    const sourceStatus = vi.spyOn(h.runtime, 'sourceLockStatus').mockReturnValue({ available: true, locked: true, file: lock })
+    writeFileSync(lock, '{}')
+    await h.runTool(ticket.sessionId, 'orchestrator_report', {
+      state: 'blocked', summary: 'source checkout is busy (tp-source-operation.lock)',
+    })
+    await h.runTool(unrelated.sessionId, 'orchestrator_report', {
+      state: 'blocked', summary: 'Waiting for TPCompileRestart.lock',
+    })
+    const recoveries = () => h!.relays(h!.runtime.masterId).filter(item => item.kind === 'lock_released')
+    await h.runtime.idle()
+    expect(recoveries()).toEqual([])
+    unlinkSync(lock)
+    sourceStatus.mockReturnValue({ available: false, locked: false, file: lock, error: 'inspection failed' })
+    await h.runtime.lockMonitor.tick()
+    await h.runtime.idle()
+    expect(recoveries()).toEqual([])
+    sourceStatus.mockReturnValue({ available: true, locked: false, file: lock })
+    await h.runtime.lockMonitor.tick()
+    await h.runtime.lockMonitor.tick()
+    await h.runtime.idle()
+    expect(recoveries()).toEqual([expect.objectContaining({
+      lock: 'tp-source-operation.lock', ticket: expect.objectContaining({ ticket_id: ticket.ticket.id }),
+    })])
   })
 
   it('notifies Feishu when a worker reports blocked on a shared-engine lock without human_action, and warns for non-lock blocked reports', async () => {

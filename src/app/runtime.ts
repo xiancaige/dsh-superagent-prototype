@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestAssignment, liveTicket, reasonText, assertTicketValidated, type AdvanceBlockCode, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, canAdvanceTicket, key, latestAssignment, latestReport, liveTicket, reasonText, assertTicketValidated, type AdvanceBlockCode, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -43,7 +43,7 @@ import { Mirror } from './mirror.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { FeishuProgressSync } from './progress-sync.ts'
-import { evaluateLockMonitor, LockOwnerMonitor, type LockMonitorReport } from './lock-monitor.ts'
+import { evaluateLockMonitor, LockOwnerMonitor, ticketWaitLock, type LockKind, type LockMonitorReport } from './lock-monitor.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -241,7 +241,7 @@ export class Runtime extends Service implements SourceHost {
   private environmentHost(): { broker: EnvironmentExclusivity; tickets: TicketedEnvironment } | undefined {
     const environment = this.recoverySettings().environment
     if (!environment) return undefined
-    const broker = new EnvironmentExclusivity(this.mounted.stateDir)
+    const broker = new EnvironmentExclusivity(this.mounted.stateDir, { onRelease: () => this.wakeReleasedLockWaiters() })
     const tickets = new TicketedEnvironment(broker, { projectFile: environment.projectFile, port: environment.port }, {
       stopEditor: ticketId => this.stopTicketEditor(ticketId, environment),
       ownsEditor: ticketId => !!this.editorRecovery?.owns(ticketId),
@@ -323,10 +323,14 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+      const advanceLockBlocked = (ticket: Ticket): boolean => {
+        const lock = ticketWaitLock(ticket)
+        return !!lock && !this.lockMonitor.isFree(lock)
+      }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), paused: () => this.paused(),
-        hasPendingMasterWork: () => hasPendingMasterWork(store),
+        hasPendingMasterWork: () => hasPendingMasterWork(store), advanceLockBlocked,
         onMasterTurnCompleted: () => {
           if (this.closing() || this.paused() || !setup.configured()) return
           recoverTimedOutEvals({ store, engine: this.engine, requestPass: () => this.passes.request() })
@@ -414,6 +418,7 @@ export class Runtime extends Service implements SourceHost {
         webPort: () => ctx.webServer?.port,
         envBroker: () => runtime.environmentHosted?.broker,
         sourceLock: () => runtime.sourceLockStatus(),
+        wakeReleasedWaiters: () => runtime.wakeReleasedLockWaiters(),
         reclaimEndedEnvironment: async ticketId => {
           const result = await runtime.engine.releaseEndedEnvironment(ticketId)
           if (result.released) runtime.passes.request()
@@ -492,6 +497,7 @@ export class Runtime extends Service implements SourceHost {
           // survive restart, and never ask a broadcast listener or an LLM to notice the end.
           if (event.type === 'ticket.ended') {
             const { ticketId, by, outcome, reason } = event.data
+            store.delete(KV.runtime.lockReleaseRelay(ticketId))
             store.delete(KV.feishu.progressSync(ticketId))
             const command = store.settings().executor.finalize.trim()
             if ((outcome === 'completed' || (outcome === 'stopped' && by === 'human')) && command && machine.workspaceMode !== 'source') {
@@ -535,6 +541,7 @@ export class Runtime extends Service implements SourceHost {
           return messages.length > 0
         },
         notifyAdvanceBlocked,
+        advanceLockBlocked,
         sourceLock: () => runtime.sourceLockStatus(),
         unlockSourceLock: input => runtime.unlockSourceLock(input),
         lockMonitor: () => runtime.lockMonitorStatus(),
@@ -604,6 +611,7 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.progressSync.start()
     this.lockMonitor.start()
+    this.wakeReleasedLockWaiters()
     // A delivery attempt left running by the stopped host is unknown, not safe to resend.
     this.engine.recoverDeliveries()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
@@ -660,6 +668,31 @@ export class Runtime extends Service implements SourceHost {
   private sourceRoot(): string | undefined {
     return resolveSourceRoot(this.mounted, this.setup.configured() ? this.setup.deployment : undefined)
   }
+  /** Wake the main Session once per still-current lock-blocked report. Reports survive a restart or a missed release event. */
+  private wakeReleasedLockWaiters(): void {
+    if (this.closing() || this.paused() || !this.configured()) return
+    try {
+      this.store.atomic(() => {
+        const free = new Map<LockKind, boolean>()
+        for (const ticket of this.store.tickets.open()) {
+          const lock = ticketWaitLock(ticket)
+          if (!lock || !canAdvanceTicket(ticket)) continue
+          if (!free.has(lock)) free.set(lock, this.lockMonitor.isFree(lock))
+          if (!free.get(lock)) continue
+          const assignment = latestAssignment(ticket)!
+          const report = latestReport(ticket)!
+          const relayId = key('lock-released', ticket.id, assignment.id, report.at, lock)
+          const marker = KV.runtime.lockReleaseRelay(ticket.id)
+          if (this.store.get(marker) === relayId) continue
+          this.sessions.relay(relayId, JSON.stringify({ kind: 'lock_released', lock, ticket: { ticket_id: ticket.id, title: ticket.title },
+            can_advance: true, read: `ticket/${ticket.id}/result` }))
+          this.store.set(marker, relayId)
+        }
+      })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not wake lock waiters: %s', String(error))
+    }
+  }
   /** Inspect the shared source checkout lock (`tp-source-operation.lock`) on the configured source repository. */
   sourceLockStatus(): SourceLockStatus {
     return inspectSourceLock(this.sourceRoot())
@@ -668,6 +701,7 @@ export class Runtime extends Service implements SourceHost {
   unlockSourceLock(input: { force?: boolean; retryBlocked?: boolean } = {}): ForceUnlockResponse {
     const result = forceUnlockSourceLock(this.sourceRoot(), { ...(input.force !== undefined ? { force: input.force } : {}) })
     const retriedTickets = input.retryBlocked ? retrySourceLockBlockedTickets(this.engine, this.store) : []
+    if (result.unlocked) this.wakeReleasedLockWaiters()
     if (retriedTickets.length) this.passes.request()
     return { ...result, retriedTickets }
   }

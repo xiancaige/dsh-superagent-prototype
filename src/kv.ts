@@ -33,7 +33,8 @@ export const KV = {
   runtime: { masterId: record<string>('master-id'),
     ticketAnalysis: family<{ input: import('./app/ticket-analysis.ts').TicketAnalysisInput; result: import('./app/ticket-analysis.ts').TicketAnalysisResult; finishedAt: string }, [ticket: string]>('ticket-analysis:'),
     evalTimeoutRecovery: family<{ attempts: number; lastAt: string }, [trigger: string]>('eval-timeout-recovery:'),
-    evalTimeoutNotice: family<string, [thread: string]>('eval-timeout-notice:') },
+    evalTimeoutNotice: family<string, [thread: string]>('eval-timeout-notice:'),
+    lockReleaseRelay: family<string, [ticket: string]>('lock-release-relay:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -37,6 +37,7 @@ export interface SessionsHost {
   paused?(): boolean
   /** Whether the main Session still has active/pending evaluations or recoverable timed-out evaluations. */
   hasPendingMasterWork?(): boolean
+  advanceLockBlocked?(ticket: Ticket): boolean
   /** Called after the main Session finishes a turn cleanly (`reason.kind === 'completed'`). */
   onMasterTurnCompleted?(): void
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
@@ -107,36 +108,41 @@ function isNonRecoveryRelay(event: SessionEvent): boolean {
     || (source.kind === 'plugin' && source.plugin === 'dsh-superagent')
 }
 
-function supervisorReports(messages: readonly UserMessage[]): { inject: boolean; ticketIds: string[]; unansweredTicketIds: string[] } {
+function supervisorReports(messages: readonly UserMessage[]): { inject: boolean; ticketIds: string[]; unansweredTicketIds: string[]; actionableAfterAnswer: string[] } {
   let inject = false
   const ticketIds: string[] = []
   const unansweredTicketIds: string[] = []
+  const actionableAfterAnswer: string[] = []
   for (const message of messages) {
     const source = message.source as { kind?: unknown; plugin?: unknown }
     if (source.kind !== 'dsh-superagent' && !(source.kind === 'plugin' && source.plugin === 'dsh-superagent')) continue
     for (const block of message.content) {
       if (block.type !== 'text') continue
       try {
-        const parsed = JSON.parse(block.text) as { kind?: unknown; state?: unknown; advance_blocked?: unknown; unanswered_triggers?: unknown; ticket?: { ticket_id?: unknown } }
+        const parsed = JSON.parse(block.text) as { kind?: unknown; state?: unknown; answer_to?: unknown; advance_blocked?: unknown; unanswered_triggers?: unknown; ticket?: { ticket_id?: unknown } }
         if (parsed.kind === 'worker_report' || parsed.kind === 'worker_attention') {
           inject = true
           if (typeof parsed.ticket?.ticket_id === 'string') {
             ticketIds.push(parsed.ticket.ticket_id)
+            if (typeof parsed.answer_to === 'string') actionableAfterAnswer.push(parsed.ticket.ticket_id)
             if ((parsed.state === 'failed' || parsed.state === 'blocked' || typeof parsed.advance_blocked === 'string')
               && Array.isArray(parsed.unanswered_triggers) && parsed.unanswered_triggers.length > 0) {
               unansweredTicketIds.push(parsed.ticket.ticket_id)
             }
           }
-        } else if (parsed.kind === 'lock_owner_alert') {
+        } else if (parsed.kind === 'lock_owner_alert' || parsed.kind === 'lock_released') {
           inject = true
-          if (typeof parsed.ticket?.ticket_id === 'string') ticketIds.push(parsed.ticket.ticket_id)
+          if (typeof parsed.ticket?.ticket_id === 'string') {
+            ticketIds.push(parsed.ticket.ticket_id)
+            if (parsed.kind === 'lock_released') actionableAfterAnswer.push(parsed.ticket.ticket_id)
+          }
         } else if (parsed.kind === 'supervisor_nudge') {
           inject = true
         }
       } catch { /* Non-JSON message: ignore. */ }
     }
   }
-  return { inject, ticketIds, unansweredTicketIds }
+  return { inject, ticketIds, unansweredTicketIds, actionableAfterAnswer }
 }
 
 /**
@@ -446,17 +452,17 @@ export class Sessions {
     const turnTickets = new Set<string>()
     const unansweredTickets = new Set<string>()
     const answeredOnlyTickets = new Set<string>()
+    const actionableAfterAnswer = new Set<string>()
     const resolvedTickets = new Set<string>()
     const recordAction = (toolName: string, rawArgs: unknown, output: unknown): void => {
       if (!master) return
       const args = (rawArgs ?? {}) as Record<string, unknown>
-      if ((toolName === 'orchestrator_ticket_advance' || toolName === 'orchestrator_ticket_retry'
-        || toolName === 'orchestrator_ticket_request_status') && typeof args.ticket_id === 'string') {
+      if ((toolName === 'orchestrator_ticket_advance' || toolName === 'orchestrator_ticket_retry') && typeof args.ticket_id === 'string') {
         resolvedTickets.add(args.ticket_id)
       } else if (toolName === 'orchestrator_ticket_manage') {
-        const results = (output as { results?: Array<{ ok?: unknown; ticket_id?: unknown }> } | undefined)?.results ?? []
+        const results = (output as { results?: Array<{ ok?: unknown; action?: unknown; ticket_id?: unknown }> } | undefined)?.results ?? []
         for (const entry of results) {
-          if (entry?.ok === true && typeof entry.ticket_id === 'string') resolvedTickets.add(entry.ticket_id)
+          if (entry?.ok === true && entry.action !== 'request_status' && typeof entry.ticket_id === 'string') resolvedTickets.add(entry.ticket_id)
         }
       } else if (toolName === 'orchestrator_reply') {
         const purpose = args.purpose
@@ -502,11 +508,13 @@ export class Sessions {
             turnTickets.clear()
             unansweredTickets.clear()
             answeredOnlyTickets.clear()
+            actionableAfterAnswer.clear()
             resolvedTickets.clear()
           }
           const reports = supervisorReports(messages)
           for (const tid of reports.ticketIds) turnTickets.add(tid)
           for (const tid of reports.unansweredTicketIds) unansweredTickets.add(tid)
+          for (const tid of reports.actionableAfterAnswer) actionableAfterAnswer.add(tid)
           if (!reports.inject) return decision
           if (decision.messages.some(message => message.source.kind === 'skill-invocation' && message.source.name === supervisorSkill.name)) {
             return decision
@@ -537,11 +545,13 @@ export class Sessions {
           const pending = [...turnTickets].filter(id => {
             if (resolvedTickets.has(id)) return false
             const current = host.store.tickets.get(id)
-            if (!current || !canAdvanceTicket(current)) return false
+            if (!current || !canAdvanceTicket(current) || host.advanceLockBlocked?.(current)) return false
             const report = latestReport(current)
             const state = report?.state
             if (state === 'ready' && report?.completion === 'implementation') return true
-            if (answeredOnlyTickets.has(id)) return false
+            // A report explicitly answering a question or a fresh lock release can still carry a next step.
+            // Do not re-nudge a previously relayed failure just for answering it.
+            if (answeredOnlyTickets.has(id) && !actionableAfterAnswer.has(id)) return false
             return state === 'waiting' || state === 'blocked' || state === 'failed' || ticketStage(current).stage === 'idle'
           })
           if (!pending.length) {

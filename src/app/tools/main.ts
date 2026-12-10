@@ -44,6 +44,8 @@ export interface MainToolsHost {
   retryFinalize?(ticketId: string, options?: { discardUncommitted?: boolean }): { retried: true }
   /** Queues workspace reclamation for an explicitly human-confirmed ended ticket. */
   confirmFinalize?(ticketId: string, endedAt: string, options?: { discardUncommitted?: boolean }): { queued: true }
+  /** A worker-reported, host-inspectable lock has not been observed free. */
+  advanceLockBlocked?(ticket: Ticket): boolean
   /** Sends an idempotent IM notice when `orchestrator_ticket_advance` is refused by a safety gate. */
   notifyAdvanceBlocked?(ticket: Ticket, code: AdvanceBlockCode): boolean
 }
@@ -410,6 +412,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         const ticketId = resolveTicketId(host.store, args.ticket_id)
         try {
+          const ticket = host.store.tickets.get(ticketId)
+          if (ticket && host.advanceLockBlocked?.(ticket)) throw new UserError('advanceEnvironmentBlocked')
           const result = host.quietly(() => host.engine.advanceTicket(ticketId, { decision: args.decision, rationale: args.rationale }))
           host.requestPass()
           return {
