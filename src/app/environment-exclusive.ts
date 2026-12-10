@@ -126,7 +126,7 @@ export interface ExclusivityDeps {
 
 const defaultAlive = (pid: number): boolean => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try { process.kill(pid, 0); return true } catch { return false }
+  try { process.kill(pid, 0); return true } catch (error) { return (error as { code?: string }).code !== 'ESRCH' }
 }
 
 const defaultGit = (directory: string, args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> => new Promise(resolve => {
@@ -356,6 +356,19 @@ export class EnvironmentExclusivity {
       heartbeat: this.now(), ...existing.facts ? { facts: { ...existing.facts } } : {} }
     this.write(resumed)
     return resumed
+  }
+
+  /** Restore an unmounted local ticket lease for cleanup, not permission to use the environment. */
+  recoverForRelease(ticketId: string): EnvironmentLease | undefined {
+    const record = this.read()
+    if (record?.holder.kind !== 'ticket' || record.holder.id !== ticketId) return undefined
+    // `wake()` treats local persisted ownership as reserved even when the old host died.
+    // Check the writer itself here; an unknown host/PID is not proof that it is gone.
+    const self = this.self()
+    if (!record.host || record.host !== self.host || !Number.isSafeInteger(record.pid) || record.pid <= 0) return undefined
+    if (record.pid !== self.pid && this.alive(record.pid)) return undefined
+    const resumed = this.resume(record.token)
+    return resumed ? this.handle(resumed) : undefined
   }
 
   private handle(record: EnvironmentLeaseRecord): EnvironmentLease {

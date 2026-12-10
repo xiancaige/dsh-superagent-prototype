@@ -595,26 +595,26 @@ export class Runtime extends Service implements SourceHost {
     reapStaleSourceLock(this.sourceRoot(), this.ctx.logger)
     await this.executor.reconcileWorkspaces()
     if (this.closing()) return
+    // Reconcile persisted ownership before resumed workers or finalize effects see the old PID.
+    this.environmentHosted?.broker.wake()
+    await this.resumeEnvironment()
+    if (this.closing()) return
     this.executor.resume()
     this.passes.start()
     this.effects.start()
     this.progressSync.start()
     this.lockMonitor.start()
-    // Phase 2 C: a restarted host keeps the ticket that holds the environment: its persisted lease is
-    // re-taken by this process and beaten, so waiting, idling and restarting never free it.
-    this.environmentHosted?.broker.wake()
-    this.resumeEnvironment()
     // A delivery attempt left running by the stopped host is unknown, not safe to resend.
     this.engine.recoverDeliveries()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   /** Re-take the leases the host's tickets already hold (see `TicketedEnvironment.acquire`) and beat them. */
-  private resumeEnvironment(): void {
+  private async resumeEnvironment(): Promise<void> {
     const environment = this.environmentHosted
     if (!environment) return
     const { broker, tickets } = environment
-    // A record whose Session process is gone (a crashed host) no longer holds anything; a live one does.
-    const record = broker.held()
+    // Inspect the persisted lease, even when its writer is dead and no in-memory handle exists.
+    const record = broker.read()
     if (record) {
       const ticket = this.store.tickets.get(record.holder.id)
       if (record.holder.kind === 'ticket' && ticket && liveTicket(ticket)) {
@@ -628,18 +628,10 @@ export class Runtime extends Service implements SourceHost {
           this.ctx.logger.warn('dsh-superagent: ticket %s could not resume its delivery lease: %s', ticket.id, String(error))
         }
       } else if (record.holder.kind === 'ticket' && ticket?.ended) {
-        // The ticket ended but its release did not finish (its editor could not be stopped, or the host stopped meanwhile):
-        // take the handle back and finish the release now, which stops the editor first and keeps the lock on a failure.
-        const ended = ticket.ended
-        void (async () => {
-          try {
-            tickets.acquire(ticket.id, ticket.title)
-            await tickets.end(ticket.id, { by: ended.by, outcome: ended.outcome }, ended.outcome === 'completed')
-          } catch (error) {
-            this.ctx.logger.warn('dsh-superagent: ticket %s could not finish releasing its TP environment: %s', ticket.id, String(error))
-          }
-        })()
-      } else if (record.holder.kind === 'session' && record.holder.id.startsWith(RECOVERY_HOLDER_PREFIX)) {
+        // Finish interrupted cleanup through the same safe release path as normal ticket closure.
+        const result = await this.engine.releaseEndedEnvironment(ticket.id)
+        if (result.error) this.ctx.logger.warn('dsh-superagent: ticket %s could not finish releasing its TP environment: %s', ticket.id, result.error)
+      } else if (broker.liveRecord(record) && record.holder.kind === 'session' && record.holder.id.startsWith(RECOVERY_HOLDER_PREFIX)) {
         // A recovery that was running when the host stopped left only its borrow; it is not a ticket's lease.
         broker.release(record.token, 'stopped', undefined, 'an interrupted recovery borrow')
       }

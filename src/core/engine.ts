@@ -303,7 +303,7 @@ export class Engine {
    * stop keeps the lock. This is the exit for a completion whose cleanup failed, and for a completed ticket an operator took
    * the environment for again to deliver it, once the delivery is done. A live ticket is handed over or stopped instead.
    * @returns whether the environment was released.
-   * @throws UserError when the ticket is unknown, still live, or holds nothing.
+   * @throws UserError when the ticket is unknown or still live.
    */
   async releaseEndedEnvironment(ticketId: string): Promise<{ released: boolean; error?: string }> {
     const ticket = this.repo.tickets.get(ticketId)
@@ -311,7 +311,6 @@ export class Engine {
     const environments = this.options.environments
     if (!environments) throw new UserError('noEnvironment')
     if (liveTicket(ticket) || !ticket.ended) throw new UserError('ticketLive')
-    if (!environments.holds(ticketId)) throw new UserError('notHolding')
     try {
       const released = await environments.end(ticketId, { by: ticket.ended.by, outcome: ticket.ended.outcome }, ticket.ended.outcome === 'completed')
       if (released) this.tickets.resumeEnvironmentWaiter()
@@ -357,10 +356,9 @@ export class Engine {
     const environments = this.options.environments
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket) throw new UserError('unknownTicket')
-    if (!environments?.release || !environments.holds(ticketId)) return { released: false }
+    if (!environments?.release) return { released: false }
     try {
-      await environments.release(ticketId)
-      return { released: true }
+      return { released: await environments.release(ticketId) }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.raise('ticket.handover', { ticketId, handedOver: false, error: `The editor release failed: ${message}` })

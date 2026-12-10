@@ -4,7 +4,7 @@
  *
  * Runs the real Engine over the real broker and `TicketedEnvironment` in a temporary state directory; no editor is launched.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -125,6 +125,60 @@ describe('on-demand environment: only the editor step is exclusive', () => {
     h.ready(second)
     expect(h.repo.tickets.get(second)!.ended?.outcome).toBe('completed')
     expect(h.hosts.stops).toHaveLength(1)
+  })
+
+  it.each(['release', 'completion', 'ended release'] as const)('removes an unmounted dead-PID lease on %s', async action => {
+    const state = dirWith()
+    const h = onDemand(state)
+    const first = h.accept('1')
+    h.settle()
+    if (action === 'ended release') h.ready(first)
+    const previous = h.foreign(200)
+    previous.acquire({ id: first, label: 'previous host lease' })
+    h.alive.delete(200)
+    expect(h.tickets.holds(first)).toBe(false)
+
+    if (action === 'release') expect(await h.engine.releaseEditor(first)).toEqual({ released: true })
+    else if (action === 'ended release') expect(await h.engine.releaseEndedEnvironment(first)).toEqual({ released: true })
+    else h.ready(first)
+
+    await vi_waitFor(() => h.broker.view().lastRelease?.ticketId === first)
+    expect(existsSync(h.broker.file)).toBe(false)
+    expect(h.broker.view().lastRelease?.reason).toBe(action === 'release' ? 'handover' : 'acceptance')
+    expect(h.hosts.stops).toHaveLength(0)
+  })
+
+  it('retains a recovered lease and its editor facts when cleanup fails', async () => {
+    const h = onDemand(dirWith())
+    const first = h.accept('1')
+    h.settle()
+    const previous = h.foreign(200)
+    previous.acquire({ id: first, label: 'previous host lease' }).annotate({ editorPid: '4321', editorStartedAt: '2026-11-03T06:00:00Z' })
+    h.alive.delete(200)
+    h.hosts.editors.add(first)
+    h.hosts.stopFailure = new Error('editor cleanup refused')
+    expect(await h.engine.releaseEditor(first)).toEqual({ released: false, error: 'editor cleanup refused' })
+    expect(h.broker.read()?.holder.id).toBe(first)
+    expect(h.tickets.recordedPid(first)).toBe('4321')
+    expect(h.tickets.recordedStart(first)).toBe('2026-11-03T06:00:00Z')
+    expect(h.hosts.stops).toEqual([{ ticketId: first, failed: true, holdsAtStop: true }])
+
+    h.hosts.stopFailure = undefined
+    expect(await h.engine.releaseEditor(first)).toEqual({ released: true })
+    expect(existsSync(h.broker.file)).toBe(false)
+  })
+
+  it.each(['other ticket', 'session', 'live PID', 'foreign host'] as const)('does not release an unmounted lease belonging to %s', async owner => {
+    const h = onDemand(dirWith())
+    const first = h.accept('1')
+    h.settle()
+    const previous = h.foreign(200, owner === 'foreign host' ? 'other-host' : undefined)
+    const { token } = previous.acquire({ id: owner === 'other ticket' ? 'other' : first, kind: owner === 'session' ? 'session' : 'ticket', label: owner })
+    if (owner !== 'live PID') h.alive.delete(200)
+
+    expect(await h.engine.releaseEditor(first)).toEqual({ released: false })
+    expect(h.broker.read()?.token).toBe(token)
+    expect(h.hosts.stops).toHaveLength(0)
   })
 
   it('does not wake any waiter on a release, since nothing waits at acceptance', async () => {

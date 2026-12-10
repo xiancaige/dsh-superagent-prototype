@@ -45,7 +45,7 @@ export class TicketedEnvironment {
   private readonly leases = new Map<string, EnvironmentLease>()
   /** The TP editor each ticket started in this process, so a stop reaches exactly that PID. */
   private readonly editorPids = new Map<string, number | undefined>()
-  /** In-flight `end()` promises by ticket id so concurrent release triggers share one editor-stop/release. */
+  /** In-flight releases by ticket id so concurrent triggers share one editor-stop/release. */
   private readonly ending = new Map<string, Promise<boolean>>()
 
   constructor(readonly broker: EnvironmentExclusivity, private readonly environment: TpEnvironment, private readonly host: TicketedEnvironmentHost) {}
@@ -55,12 +55,8 @@ export class TicketedEnvironment {
    * Unlike a handover there is no scene export (the ticket's own worktree is not shared), and the ticket keeps running.
    * @throws when the editor could not be stopped; the ticket keeps the lock.
    */
-  async release(ticketId: string): Promise<void> {
-    const lease = this.lease(ticketId)
-    if (!lease) return
-    await this.stopEditor(ticketId)
-    lease.release('handover', ticketId)
-    this.leases.delete(ticketId)
+  release(ticketId: string): Promise<boolean> {
+    return this.finishRelease(ticketId, 'handover')
   }
 
   /** The resources the lease covers: the TP editor, the port, the project, and this ticket's directory. */
@@ -187,17 +183,22 @@ export class TicketedEnvironment {
    * @returns whether this call released the environment.
    */
   async end(ticketId: string, ended: { by: 'executor' | 'human'; outcome: string }, acceptancePassed: boolean): Promise<boolean> {
-    const inflight = this.ending.get(ticketId)
-    if (inflight) return inflight
-    const lease = this.lease(ticketId)
-    if (!lease) return false
     // The ticket's work is complete and its acceptance passed: `acceptance`. A person stopping it:
     // `stopped`. An end by itself (dropped, merged, closed) leaves no worker that may touch the
     // environment, so it is a stop of the work as well. Anything else keeps the lock.
     const reason: ReleaseReason | undefined = ended.outcome === 'completed'
       ? (acceptancePassed ? 'acceptance' : undefined)
       : ['stopped', 'dropped', 'merged', 'closed'].includes(ended.outcome) ? 'stopped' : undefined
-    if (!reason) return false
+    return reason ? this.finishRelease(ticketId, reason) : false
+  }
+
+  private async finishRelease(ticketId: string, reason: ReleaseReason): Promise<boolean> {
+    const inflight = this.ending.get(ticketId)
+    if (inflight) return inflight
+    const lease = this.lease(ticketId) ?? this.broker.recoverForRelease(ticketId)
+    if (!lease) return false
+    // Make recorded editor PID/start facts available to cleanup after a restart, too.
+    this.leases.set(ticketId, lease)
     const task = (async () => {
       await this.stopEditor(ticketId)
       lease.release(reason, ticketId)

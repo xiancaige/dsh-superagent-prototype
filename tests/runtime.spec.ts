@@ -8,9 +8,11 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { hostname } from 'node:os'
+import { broker } from './fixtures/environment.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
-import { mandateInstructions } from '../src/executor/dsh.ts'
+import { DshExecutor, mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -1897,6 +1899,35 @@ it('uploads a worktree image through the local worker tool to the originating Fe
   expect(upload[0]).toEqual([BOT(), ['im', '+messages-reply', '--message-id', 'om_902', '--reply-in-thread',
     '--idempotency-key', expect.stringMatching(/^[0-9a-f]{32}$/), '--image', './.temp/screenshot.png', '--as', 'bot', '--format', 'json'], cwd])
   expect(upload[1]).toEqual(upload[0])
+})
+
+it('finishes an ended ticket’s dead-PID environment release before restart is ready', async () => {
+  const { ticket } = await acceptedTicket()
+  runtime.engine.stopTicket(ticket.id)
+  const deadPid = 2147483647
+  const persisted = broker(hostname(), deadPid, () => false, directory)
+  persisted.acquire({ id: ticket.id, label: 'interrupted cleanup' })
+  const { file } = persisted
+  const lockPresentAtWorkerResume: boolean[] = []
+  const resume = DshExecutor.prototype.resume
+  vi.spyOn(DshExecutor.prototype, 'resume').mockImplementation(function (this: DshExecutor) {
+    lockPresentAtWorkerResume.push(!!persisted.read())
+    return resume.call(this)
+  })
+  const originalProbe = process.kill.bind(process)
+  vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error('No such process'), { code: 'ESRCH' })
+    return originalProbe(pid, signal)
+  })
+
+  await restart({ environmentMode: 'editor', environment: {
+    recoveryEnabled: true, projectFile: join(directory, 'TP.uproject'), editorExe: join(directory, 'UnrealEditor.exe'),
+    mcpPort: 55255, captureTool: 'capture', captureToolset: 'test', waitSeconds: 30,
+  } })
+  await runtime.ready
+  expect(lockPresentAtWorkerResume).toEqual([false])
+  expect(() => readFileSync(file)).toThrow(/ENOENT/)
+  expect(runtime.environmentView().lastRelease).toMatchObject({ reason: 'stopped', ticketId: ticket.id })
 })
 
 it('creates the main Session in the project root instead of a nested stateDir when projectFile or sourceRoot is configured', async () => {
