@@ -128,8 +128,12 @@ export function buildModelCard(
   }
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: MODEL_CARD_TITLES[target] } }, body: { elements } }
 }
-export function buildTicketsCard(all: readonly Ticket[], options: { filter?: TicketCommandFilter; page?: number; paused?: boolean;
-  maxWorkers?: number; request?: string } = {}): object {
+function topicButton(url: string) {
+  return { tag: 'button', text: { tag: 'plain_text', content: '打开话题' }, type: 'default', width: 'fill',
+    behaviors: [{ type: 'open_url', default_url: url }] }
+}
+export async function buildTicketsCard(all: readonly Ticket[], options: { filter?: TicketCommandFilter; page?: number; paused?: boolean;
+  maxWorkers?: number; request?: string; topicUrl?: (ticket: Ticket) => Promise<string | undefined> } = {}): Promise<object> {
   const filter = options.filter ?? 'open'
   const sorted = newestTickets(all)
   const filtered = sorted.filter(t => filter === 'all' ? true : filter === 'open' ? liveTicket(t) : ticketStage(t).stage === filter)
@@ -145,7 +149,8 @@ export function buildTicketsCard(all: readonly Ticket[], options: { filter?: Tic
   if (!slice.length) {
     elements.push({ tag: 'markdown', content: filter === 'open' ? '当前无进行中工单，可点下方查看全部工单。' : '暂无符合条件的工单。' })
   }
-  for (const ticket of slice) {
+  const topicUrls = await Promise.all(slice.map(ticket => options.topicUrl?.(ticket)))
+  for (const [index, ticket] of slice.entries()) {
     const report = latestReport(ticket)
     const note = ticket.attention ? `待回答：${singleLine(ticket.attention.question, 40)}`
       : ticket.delivery ? `投递失败：${singleLine(ticket.delivery.error, 40)}`
@@ -154,12 +159,8 @@ export function buildTicketsCard(all: readonly Ticket[], options: { filter?: Tic
       tag: 'markdown',
       content: `**${ticket.id.slice(0, 8)}** [${ticketStateText(ticket)}] ${singleLine(ticket.title, 36)}${note ? `\n${note}` : ''}`,
     })
-    elements.push({
-      tag: 'button',
-      text: { tag: 'plain_text', content: `详情 ${ticket.id.slice(0, 8)}`.slice(0, 40) },
-      type: 'default', width: 'fill',
-      behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'detail', ticketId: ticket.id, ...req } }],
-    })
+    const url = topicUrls[index]
+    if (url) elements.push(topicButton(url))
   }
   if (filter !== 'all') {
     elements.push({ tag: 'button', text: { tag: 'plain_text', content: '查看全部工单' }, type: 'default', width: 'fill',
@@ -199,8 +200,7 @@ export function buildTicketDetailCard(ticket: Ticket, request?: string, topicUrl
     `更新：${ticket.updatedAt}`,
   ]
   const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: lines.join('\n') }]
-  if (topicUrl) elements.push({ tag: 'button', text: { tag: 'plain_text', content: '打开话题' }, type: 'default', width: 'fill',
-    behaviors: [{ type: 'open_url', default_url: topicUrl }] })
+  if (topicUrl) elements.push(topicButton(topicUrl))
   elements.push({ tag: 'button', text: { tag: 'plain_text', content: '返回工单列表' }, type: 'default', width: 'fill',
     behaviors: [{ type: 'callback', value: { cmd: 'ticket', action: 'list', filter: 'open', page: 1, ...req } }] })
   return { schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: `工单 ${ticket.id.slice(0, 8)}` } }, body: { elements } }
@@ -391,7 +391,7 @@ export class FeishuCommands {
           const request = randomUUID()
           let card: object
           if (value.action === 'list') {
-            card = this.ticketsCard({ filter: value.filter ?? 'open', page: value.page ?? 1 }, request)
+            card = await this.ticketsCard({ filter: value.filter ?? 'open', page: value.page ?? 1 }, request)
           } else {
             if (!value.ticketId) return false
             card = await this.ticketDetailCard(value.ticketId, request)
@@ -454,7 +454,7 @@ export class FeishuCommands {
           target: 'all',
         })
       } else {
-        card = this.ticketsCard({ filter: 'open', page: 1 }, request)
+        card = await this.ticketsCard({ filter: 'open', page: 1 }, request)
       }
       store.set(cards(request), { actor: input.operator, direct: true, at: Date.now() })
       try {
@@ -603,7 +603,7 @@ export class FeishuCommands {
         const request = randomUUID()
         const card = rawCommand === '/ticket' && cardArgs.length === 1
           ? await this.ticketDetailCard(cardArgs[0]!, request)
-          : this.ticketsCard(this.parseTicketsArgs(cardArgs), request)
+          : await this.ticketsCard(this.parseTicketsArgs(cardArgs), request)
         const chatId = String(trigger.meta.chatId)
         store.set(cards(request), { actor: trigger.actor.id, chatId, direct: trigger.meta.direct === true, at: Date.now() })
         await this.host.sendModelCard({ id: trigger.id, chatId }, card)
@@ -712,13 +712,15 @@ export class FeishuCommands {
     }
     return matches[0]!
   }
-  private async ticketDetailCard(target: string, request: string): Promise<object> {
+  private async ticketTopicUrl(ticket: Ticket): Promise<string | undefined> {
     const { store, sources, topicLink } = this.host
+    if (!topicLink) return
+    const origin = store.triggers.get(ticket.origin.triggerId)
+    if (origin?.source === 'feishu' && sources.scope(origin).listened) return topicLink(origin)
+  }
+  private async ticketDetailCard(target: string, request: string): Promise<object> {
     const ticket = this.resolveTicket(target)
-    const origin = topicLink && store.triggers.get(ticket.origin.triggerId)
-    const topicUrl = origin && origin.source === 'feishu' && sources.scope(origin).listened
-      ? await topicLink?.(origin) : undefined
-    return buildTicketDetailCard(ticket, request, topicUrl)
+    return buildTicketDetailCard(ticket, request, await this.ticketTopicUrl(ticket))
   }
   private parseTicketsArgs(args: string[]): { filter: TicketCommandFilter; page: number } {
     let filter: TicketCommandFilter = 'open', page = 1
@@ -730,11 +732,11 @@ export class FeishuCommands {
     }
     return { filter, page }
   }
-  private ticketsCard(options: { filter: TicketCommandFilter; page: number }, request: string): object {
+  private ticketsCard(options: { filter: TicketCommandFilter; page: number }, request: string): Promise<object> {
     const settings = this.host.store.settings()
     return buildTicketsCard(this.allTickets(), {
       ...options, paused: settings.paused, maxWorkers: settings.executor.maxWorkers,
-      request,
+      request, topicUrl: ticket => this.ticketTopicUrl(ticket),
     })
   }
   private async ticketCardAction(value: Extract<z.infer<typeof callbackSchema>['action']['value'], { cmd: 'ticket' }>): Promise<string> {

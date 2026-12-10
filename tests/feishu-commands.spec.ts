@@ -67,7 +67,7 @@ it('does not advertise unavailable operators in help or ticket cards and makes o
       chat_id: 'oc_chat', token: prior.action, action_value: JSON.stringify({ ...prior, action: 'stop', ticketId: 'ticket' }) }))).toBe(false)
   }
 })
-it('opens the ticket’s original Feishu topic from its detail card, not the chat showing the list', async () => {
+it('opens the original Feishu topic directly from the management list and omits unavailable links', async () => {
   const { host, trigger, replies } = fixture()
   const origin = feishuTrigger({ message_id: 'om_source', chat_id: 'oc_source', chat_type: 'group', sender_id: 'ou_operator',
     sender_type: 'user', content: 'Original request', create_time: '1794140000000' }, 'ou_bot', 'cli_bot')!
@@ -83,29 +83,45 @@ it('opens the ticket’s original Feishu topic from its detail card, not the cha
   const cards: any[] = []
   host.sendModelCard = async (_target, card) => { cards.push(card) }
   const commands = new FeishuCommands(host)
-  await commands.receive(trigger('/tickets card', 'om_list'))
-  const value = cards[0]!.body.elements.find((el: any) => el.behaviors?.[0]?.value?.action === 'detail').behaviors[0].value
-  const click = (token: string) => modelCardAction({ type: 'card.action.trigger', operator_id: 'ou_operator',
-    chat_id: 'oc_chat', token, action_value: JSON.stringify(value) })
-  expect(await commands.cardAction(click('detail'))).toBe(true)
-  const elements = cards[1]!.body.elements
-  expect(elements[1]).toMatchObject({ tag: 'button', text: { content: '打开话题' } })
-  expect(elements[1].behaviors).toEqual([{ type: 'open_url', default_url: url }])
-  expect(elements[2].text.content).toBe('返回工单列表')
-  expect(replies).toHaveLength(0)
+  const buttons = (card: any) => card.body.elements.filter((el: any) => el.tag === 'button')
+  const topicButton = { tag: 'button', text: { content: '打开话题' }, behaviors: [{ type: 'open_url', default_url: url }] }
+  const expectNoTopic = (card: any) => {
+    expect(buttons(card).map((el: any) => el.text.content)).toEqual(['查看全部工单', '暂停调度'])
+  }
+
+  expect(await commands.menuAction({ key: 'tickets', operator: 'ou_operator', id: 'ev_list' })).toBe(true)
+  expect(cards).toHaveLength(1)
+  expect(buttons(cards[0]).map((el: any) => el.text.content)).toEqual(['打开话题', '查看全部工单', '暂停调度'])
+  expect(buttons(cards[0])[0]).toMatchObject(topicButton)
+  const listAction = buttons(cards[0])[1].behaviors[0].value
+  expect(await commands.cardAction(modelCardAction({ type: 'card.action.trigger', operator_id: 'ou_operator',
+    chat_id: 'oc_chat', token: 'all', action_value: JSON.stringify(listAction) }))).toBe(true)
+  expect(buttons(cards[1])[0]).toMatchObject(topicButton)
 
   await commands.receive(trigger('/ticket ticket card', 'om_detail'))
-  expect(cards[2]!.body.elements[1]).toEqual(elements[1])
-  ticket.origin.triggerId = 'unavailable'
-  expect(await commands.cardAction(click('detail-without-origin'))).toBe(true)
-  expect(cards[3]!.body.elements[1].text.content).toBe('返回工单列表')
+  expect(buttons(cards[2])[0]).toMatchObject(topicButton)
+  expect(buttons(cards[2])[1].text.content).toBe('返回工单列表')
   expect(lark).toHaveBeenCalledExactlyOnceWith(['im', '+messages-mget', '--message-ids', 'om_source', '--no-reactions'])
+
+  host.sources.scope = candidate => candidate.meta.chatId === 'oc_source'
+    ? { listened: false, reason: 'off' } : { listened: true, observed: false }
+  await commands.receive(trigger('/tickets card', 'om_off_scope'))
+  expectNoTopic(cards[3])
+  expect(lark).toHaveBeenCalledTimes(1)
+  host.sources.scope = () => ({ listened: true, observed: false })
+
+  ticket.origin.triggerId = 'unavailable'
+  await commands.receive(trigger('/tickets card', 'om_missing_origin'))
+  expectNoTopic(cards[4])
+  expect(lark).toHaveBeenCalledTimes(1)
 
   ticket.origin.triggerId = origin.id
   linkHost.links.set('oc_source:om_source', origin.url)
   lark.mockResolvedValueOnce({ messages: [{ message_id: 'om_source', chat_id: 'oc_source', message_app_link: origin.url }] })
-  expect(await commands.cardAction(click('detail-with-chat-only'))).toBe(true)
-  expect(cards[4]!.body.elements[1].text.content).toBe('返回工单列表')
+  await commands.receive(trigger('/tickets card', 'om_chat_only'))
+  expectNoTopic(cards[5])
+  expect(lark).toHaveBeenCalledTimes(2)
+  expect(replies).toHaveLength(0)
 })
 
 it('uses the legacy callback shape and preserves owner checks before model selection', async () => {
